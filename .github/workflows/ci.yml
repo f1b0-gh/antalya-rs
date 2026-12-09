@@ -87,7 +87,7 @@ jobs:
       - run: cargo doc --locked --all-features --no-deps
       - name: Check package contents
         run: |
-          cargo package --locked --list > "$RUNNER_TEMP/package-files.txt"
+          cargo package --registry crates-io --locked --list > "$RUNNER_TEMP/package-files.txt"
           python3 - "$RUNNER_TEMP/package-files.txt" <<'PY'
           from pathlib import Path
           import sys
@@ -96,7 +96,7 @@ jobs:
           assert not any(p.startswith((".local/", ".jj/", ".aws/", ".codex/", ".agents/")) or "__pycache__" in p for p in files), "private files in package"
           PY
       - name: Verify the publication package
-        run: cargo package --locked --all-features
+        run: cargo package --registry crates-io --locked --all-features
 
   server:
     name: Server (${{ matrix.name }})

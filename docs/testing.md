@@ -15,7 +15,7 @@ cargo test --locked --no-default-features
 cargo test --locked --no-default-features --features tls
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo fmt --check
-cargo package --locked --all-features
+cargo package --registry crates-io --locked --all-features
 ```
 
 The tests exercise request construction, bearer handling, typed parameters,
@@ -37,7 +37,7 @@ for executed results.
 Package verification requires a clean working tree and registry access. It verifies
 the archive's build, while the feature matrix and server jobs exercise behavior.
 Before publishing a new version, also run
-`cargo publish --dry-run --locked --all-features`. CI uses `cargo package` so it
+`cargo publish --registry crates-io --dry-run --locked --all-features`. CI uses `cargo package` so it
 can verify an already-published version without registry duplicate-version warnings.
 The docs.rs build enables all features, including TLS.
 

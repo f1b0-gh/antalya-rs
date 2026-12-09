@@ -146,3 +146,17 @@ profiling commands. Generate the local API reference with
 `cargo doc --locked --all-features --no-deps`.
 
 Licensed under [Apache-2.0](https://github.com/f1b0-gh/antalya-rs/blob/main/LICENSE).
+
+## Cargo registry selection
+
+Cargo defaults to the `kellnr` alias for registry commands in this checkout.
+Set `CARGO_REGISTRIES_KELLNR_INDEX` to your environment's Cargo index URL
+(for a sparse index, include the `sparse+` prefix and the trailing slash).
+The index can also be set in the operator's Cargo configuration under
+`[registries.kellnr]`. Supply the token for that registry through the
+runner's credentials. Public dependencies continue to resolve from crates.io.
+
+Use `--registry crates-io` for public package checks and installs.
+After a release is verified on Kellnr, maintainers can separately publish
+the selected package and version from the same commit using
+`cargo publish -p PACKAGE --registry crates-io`.
