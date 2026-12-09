@@ -1,0 +1,5 @@
+[registry]
+default = "kellnr"
+
+[registries.kellnr]
+credential-provider = ["cargo:token"]
