@@ -9,13 +9,15 @@ The crate combines the official ClickHouse client and Arrow readers with explici
 IPC exports. Authorization and token acquisition belong to your application.
 This is an unofficial client, maintained independently of Altinity.
 
+The published Rust client is [0.1.1 on crates.io](https://crates.io/crates/antalya-rs/0.1.1). Its [source tag](https://github.com/f1b0-gh/antalya-rs/tree/v0.1.1) and [archive checksum](https://crates.io/api/v1/crates/antalya-rs/0.1.1) identify the code used by the examples. The compressed archive has SHA-256 `7e62072e6ded6a106097979df75e37d70f02ab61d2b4a45db5afdf0421e24ebd`.
+
 ## Getting started
 
 Add the crate to your application:
 
 ```toml
 [dependencies]
-antalya-rs = { version = "0.1", features = ["tls"] }
+antalya-rs = { version = "=0.1.1", features = ["tls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -78,7 +80,7 @@ and cancellation still use query-log observation.
 
 The default fixture targets `26.6.8.20004.altinityantalya`. The optional `InBand`
 strategy uses framed HTTP completion on a separate compatible server fixture;
-see the [client guide](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/client.md#measured-arrow-transport-and-framed-completion).
+see the [client guide](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#measured-arrow-transport-and-framed-completion).
 Project Dynamic/JSON values explicitly in SQL when an Arrow representation is
 needed.
 
@@ -90,14 +92,14 @@ needed.
 | Arrow / ClickHouse crates | **59.3.3 / 0.15.3** | Qualified together for HTTP transport and Arrow IPC decoding. Exact pins preserve the tested combination and keep Rust Arrow types aligned. |
 
 Version **0.1 makes no compatibility claim beyond this tested setup**, including
-the server fixtures and feature matrix in [testing](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/testing.md).
+the server fixtures and feature matrix in [testing](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/testing.md).
 Consumers exchanging `RecordBatch` values must resolve the same Arrow release.
 Dependency upgrades are qualified together through the
-[update policy](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/testing.md#arrow-compatibility).
+[update policy](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/testing.md#arrow-compatibility).
 
 ## API guide
 
-See the [API reference](https://docs.rs/antalya-rs) for public types and methods.
+See the [API reference](https://docs.rs/antalya-rs/0.1.1/antalya_rs/) for public types and methods.
 To build it locally, use the command below.
 
 Start with `AntalyaClient::fetch_arrow` and `Execution::next_batch`, or `export`
@@ -106,18 +108,18 @@ for applications that need durable intent, separate authorization of dispatch,
 or reconciliation after a lost response.
 
 
-- [Configuration and queries](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/client.md#configuration-and-credentials):
+- [Configuration and queries](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#configuration-and-credentials):
   bearer credentials, database selection, typed parameters, and transport policy.
-- [Results and completion](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/client.md#results-and-completion):
+- [Results and completion](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#results-and-completion):
   provisional batches, terminal strategies, progress, and cancellation.
-- [Recovery and prepared execution](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/client.md#recovery-and-prepared-execution):
+- [Recovery and prepared execution](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#recovery-and-prepared-execution):
   receipts, explicit admission, and observation without replay.
-- [Validated IPC exports](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/client.md#validated-ipc-exports):
+- [Validated IPC exports](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#validated-ipc-exports):
   Arrow file/stream validation and atomic publication.
-- [Resource limits and diagnostics](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/client.md#resource-limits-and-diagnostics):
+- [Resource limits and diagnostics](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#resource-limits-and-diagnostics):
   bounded admission, retained-byte accounting, metrics, and typed errors.
-- [Host authorization](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/client.md#host-authorization) and
-  [SQL helpers](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/client.md#sql-helpers): frozen requests and typed DDL builders.
+- [Host authorization](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#host-authorization) and
+  [SQL helpers](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#sql-helpers): frozen requests and typed DDL builders.
 
 **Defaults admit 16 queries but fund only four simultaneous high-level batch
 reads:** each pending read reserves 16 MiB from the shared 64 MiB budget. Retained
@@ -141,22 +143,8 @@ cargo run --locked --features tls --example ipc -- file result.arrow
 ```
 
 The examples default to `http://127.0.0.1:8123` if `ANTALYA_URL` is unset.
-See [testing](https://github.com/f1b0-gh/antalya-rs/blob/main/docs/testing.md) for the feature matrix, Docker fixtures, and
+See [testing](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/testing.md) for the feature matrix, Docker fixtures, and
 profiling commands. Generate the local API reference with
 `cargo doc --locked --all-features --no-deps`.
 
-Licensed under [Apache-2.0](https://github.com/f1b0-gh/antalya-rs/blob/main/LICENSE).
-
-## Cargo registry selection
-
-Cargo defaults to the `kellnr` alias for registry commands in this checkout.
-Set `CARGO_REGISTRIES_KELLNR_INDEX` to your environment's Cargo index URL
-(for a sparse index, include the `sparse+` prefix and the trailing slash).
-The index can also be set in the operator's Cargo configuration under
-`[registries.kellnr]`. Supply the token for that registry through the
-runner's credentials. Public dependencies continue to resolve from crates.io.
-
-Use `--registry crates-io` for public package checks and installs.
-After a release is verified on Kellnr, maintainers can separately publish
-the selected package and version from the same commit using
-`cargo publish -p PACKAGE --registry crates-io`.
+Licensed under [Apache-2.0](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/LICENSE).

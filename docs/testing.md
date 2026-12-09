@@ -144,3 +144,21 @@ machine load, resource limits, and compilation/setup time separately. Phase
 durations can overlap, and first provisional batch latency differs from
 confirmed-result latency. Local component measurements do not establish service
 latency or a performance advantage over another database.
+
+## Cargo registry selection
+
+Cargo defaults to the `kellnr` alias for registry commands in this checkout.
+Set `CARGO_REGISTRIES_KELLNR_INDEX` to your environment's Cargo index URL
+(for a sparse index, include the `sparse+` prefix and the trailing slash).
+The index can also be set in the operator's Cargo configuration under
+`[registries.kellnr]`. Supply the token for that registry through the
+runner's credentials. Public dependencies continue to resolve from crates.io.
+
+Use `--registry crates-io` for public package checks and installs.
+After a release is verified on Kellnr, maintainers can separately publish
+the selected package and version from the same commit using
+`cargo publish -p PACKAGE --registry crates-io`.
+
+## Review user documentation
+
+Check user-facing examples, defaults and prerequisites against the archive for the named release. Verify its registry checksum and source tag or packaged commit. Identify checkout-only features and the revision used for benchmarks. Follow documentation links from the packaged README as well as from the repository. Keep contributor work plans outside user guides, websites and distributed packages. Retain dated measurements, limitations and reproducible contracts with their evidence.
