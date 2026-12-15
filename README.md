@@ -148,3 +148,5 @@ profiling commands. Generate the local API reference with
 `cargo doc --locked --all-features --no-deps`.
 
 Licensed under [Apache-2.0](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/LICENSE).
+
+[Rust crate reference](docs/rust-crates.md)
