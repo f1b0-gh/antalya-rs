@@ -1,6 +1,6 @@
 # Client guide
 
-[Getting started](../README.md) · [Migrating to 0.2](compatibility.md) · [Testing](testing.md)
+[Getting started](../README.md) · [Migrating to 0.3](compatibility.md) · [Testing](testing.md)
 
 Start with `fetch_arrow` and `next_batch`, `execute_command` for DDL, or `export`
 for validated files. The prepared/admitted APIs support applications that persist
@@ -178,7 +178,7 @@ println!("Confirmed in {:?}", report.metrics.total);
 # }
 ```
 
-`CommandError::BeforeDispatch` carries a local refusal. The `Failed`,
+`CommandError::BeforeDispatch` indicates that the command was never sent. The `Failed`,
 `Cancelled` and `Unknown` variants carry the attempted command's report.
 Use `error.report()` to inspect timings and `metrics.last_error`. A timeout
 during dispatch and a setting or privilege refusal yield `Unknown`.
@@ -187,7 +187,28 @@ Choose `execute_command_report` if you want to handle all outcomes explicitly.
 Only pre-dispatch failures return `Err` from that method. Check the returned
 `outcome` or call `report.ensure_success()?` before relying on command effects.
 Never call one method to retry the other after a lost reply.
-Use a [prepared command](#commands-and-durable-side-effects) for reconciliation.
+Use a [prepared command](#commands-and-durable-side-effects) when you need
+a receipt before dispatch.
+
+Both direct command methods first run
+`SELECT currentUser() AS principal` within the operation deadline. If this
+fails, no command is sent. Every returned report includes the original
+endpoint, query ID, random marker, authenticated principal and optional
+log search bound in `report.receipt`. Debug output redacts these fields.
+To investigate an unknown effect, use an authorized client for the same
+endpoint and principal. This performs only control requests.
+
+```rust,no_run
+# use antalya_rs::{AntalyaClient, CommandReport, Error, RemoteTermination};
+# async fn reconcile(client: &AntalyaClient, report: &CommandReport) -> Result<RemoteTermination, Error> {
+let termination = client.confirm_termination(&report.receipt).await?;
+# Ok(termination)
+# }
+```
+
+A missing log record leaves the effect unknown. Keep the receipt and check
+the external state before considering a retry. If the task is cancelled
+before a report arrives, only a prepared command can supply a saved receipt.
 
 ## Validated IPC exports
 
@@ -196,7 +217,16 @@ private temporary storage, enforces `max_bytes`, validates Arrow batches and
 completion, then publishes atomically. `Overwrite::Forbid` is the default.
 `Replace` overwrites only after validation. Bounded blocking workers perform
 filesystem operations. A two-message queue carries charged copies of at most
-64 KiB. Validation reserves the same allowance as one high-level batch read.
+64 KiB.
+
+Validation always reserves
+`2 * max_batch_bytes + 512 KiB` for encoded data, expanded data and metadata,
+even when the requested compression is `None`. A file also needs its footer
+throughout decoding, adding `max(64 KiB, max_batch_bytes)`. At default limits
+this is 32.5 MiB for a stream and 48.5 MiB for a file. If the shared budget
+cannot fit the reservation, the client returns `Phase::Validation` with
+`Cause::Capacity` before creating a temporary file or sending a query.
+Otherwise the worker holds the reservation during validation after spooling.
 
 The effective file limit is the smaller of `ExportOptions::max_bytes` (1 GiB)
 and `ExecutionLimits::max_total_bytes` (512 MiB), so **the default is 512 MiB**.
@@ -210,7 +240,7 @@ and declared expansion before decoding. IPC messages allow 64 KiB of metadata.
 File footers are capped at the larger of 64 KiB and `max_batch_bytes`. For
 compatibility with servers returning compressed IPC, exports accept Zstd and
 LZ4 frames. LZ4 output is counted with a bounded read before Arrow decodes it.
-Codec scratch, footer data and transient allocations contribute to process memory.
+Codec scratch, dictionary state and transient allocations also consume process memory.
 
 Cancellation before the commit decision preserves the destination. A commit
 already in progress may finish after the future is dropped. Worker cleanup keeps
@@ -315,10 +345,21 @@ let released = client.release_quarantined(&proof);
 
 The original shared pool releases the matching slot once. A foreign observation,
 a live owner or a repeated release returns `false`. Mere observation leaves
-capacity unchanged. Without a saved receipt and terminal proof the slot stays
-quarantined. Releasing it cannot recover discarded rows. `cancel()` invalidates
+capacity unchanged. By default, the slot stays quarantined until the host
+supplies a matching terminal observation. Releasing it cannot recover
+discarded rows. `cancel()` invalidates
 delivery before requesting remote cancellation; cancelling that future keeps the
 slot quarantined. A new client does not recover an outstanding-work ledger.
+
+A trusted host can also call
+`client.release_quarantined_after_fence(&receipt)` if it has independent
+evidence that this exact request cannot be running or arrive later. For
+example, a gateway may durably record that it rejected the request before
+forwarding and cannot replay it. A timeout, disconnect or empty log lookup
+is insufficient. This call trusts the host and performs no network check.
+A mistaken release can exceed admission limits. It restores one dropped
+slot in the original shared pool, leaves the command outcome unchanged
+and grants no permission to retry.
 
 ## Commands and durable side effects
 

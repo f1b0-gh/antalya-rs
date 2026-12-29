@@ -258,19 +258,15 @@ impl Execution {
         })
     }
 
-    fn quarantine(&self, permit: OwnedSemaphorePermit) {
-        // Both admission paths validate the receipt bounds before dispatch.
-        // Fail closed if a future path cannot supply a valid identity.
-        let Ok(receipt) = self.receipt() else {
-            permit.forget();
-            return;
-        };
+    // Both owners retain the validated receipt from before dispatch. Dropping
+    // them must never need to validate a receipt or forget a permit.
+    fn quarantine(&self, receipt: &RecoveryReceipt, permit: OwnedSemaphorePermit) {
         self.client
             .resources
             .quarantined
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((receipt, permit));
+            .push((receipt.clone(), permit));
     }
     pub fn query_id(&self) -> &str {
         &self.query.id
@@ -689,6 +685,9 @@ fn progress(row: &Value) -> Option<Progress> {
 #[must_use = "check report.outcome or call report.ensure_success() before relying on command effects"]
 #[derive(Clone, Debug)]
 pub struct CommandReport {
+    /// Original attempt identity for [observation](AntalyaClient::observe_terminal).
+    /// A receipt alone cannot establish whether the command ran.
+    pub receipt: RecoveryReceipt,
     pub outcome: Outcome,
     pub metrics: ExecutionMetrics,
 }
@@ -740,6 +739,26 @@ impl AntalyaClient {
     pub async fn fetch_arrow(&self, query: Query) -> Result<Execution, Error> {
         self.prepare_execution(query, None).await?.start()
     }
+    async fn current_principal(
+        &self,
+        deadline: Instant,
+        metrics: &mut ExecutionMetrics,
+    ) -> Result<String, Error> {
+        let query = probe("SELECT currentUser() AS principal")?;
+        metrics.control_requests += 1;
+        let identity = timed(
+            &mut metrics.identity,
+            self.json_until(&query, deadline, Phase::Identity),
+        )
+        .await?;
+        identity["data"]
+            .as_array()
+            .filter(|rows| rows.len() == 1)
+            .and_then(|rows| rows[0]["principal"].as_str())
+            .map(str::to_owned)
+            .ok_or(Error::at(Phase::Identity, Cause::IdentityMismatch))
+    }
+
     async fn prepare_execution(
         &self,
         query: Query,
@@ -754,24 +773,10 @@ impl AntalyaClient {
             queued: started.elapsed(),
             ..ExecutionMetrics::default()
         };
-        if let Some(principal) = principal.as_deref() {
-            let begin = Instant::now();
-            let identity = self
-                .json_until(
-                    &probe("SELECT currentUser() AS principal")?,
-                    deadline,
-                    Phase::Identity,
-                )
-                .await?;
-            metrics.identity = begin.elapsed();
-            metrics.control_requests = 1;
-            if identity["data"]
-                .as_array()
-                .is_none_or(|rows| rows.len() != 1)
-                || identity["data"][0]["principal"].as_str() != Some(principal)
-            {
-                return Err(Error::at(Phase::Identity, Cause::IdentityMismatch));
-            }
+        if let Some(expected) = principal.as_deref()
+            && self.current_principal(deadline, &mut metrics).await? != expected
+        {
+            return Err(Error::at(Phase::Identity, Cause::IdentityMismatch));
         }
         let (query, nonce, log_since) = tracked(self.scoped(&query));
         Ok(PreparedExecution {
@@ -804,7 +809,24 @@ impl AntalyaClient {
     /// This does not recover discarded output or authorize a retry.
     #[must_use]
     pub fn release_quarantined(&self, observed: &TerminalObservation) -> bool {
-        let proof = observed.receipt();
+        self.release_slot(observed.receipt())
+    }
+
+    /// Return one local slot when the host independently established that the
+    /// exact attempt cannot be running or arrive later. For example, a trusted
+    /// gateway durably rejected it before forwarding and cannot replay it.
+    ///
+    /// Prefer [terminal evidence](Self::release_quarantined). A timeout, a closed
+    /// connection or absence from the query log is insufficient. The caller
+    /// owns this decision. An incorrect assertion can exceed server admission.
+    /// This performs no I/O, leaves the outcome unknown and never permits a retry.
+    /// Live, foreign and previously released attempts return `false`.
+    #[must_use]
+    pub fn release_quarantined_after_fence(&self, receipt: &RecoveryReceipt) -> bool {
+        self.release_slot(receipt)
+    }
+
+    fn release_slot(&self, proof: &RecoveryReceipt) -> bool {
         let mut slots = self
             .resources
             .quarantined
@@ -886,6 +908,8 @@ impl AntalyaClient {
             .map_err(|e| Error::from_upstream(Phase::Data, &e))
     }
     /// Execute once and require terminal proof of success.
+    /// A bounded identity lookup precedes dispatch so every report carries
+    /// an authenticated [recovery receipt](CommandReport::receipt).
     ///
     /// Dispatch timeouts and missing evidence return [`CommandError::Unknown`].
     /// The command may have taken effect. Reconcile before considering a retry.
@@ -905,7 +929,8 @@ impl AntalyaClient {
 
     /// Execute once and return the report for any attempted command, including
     /// failed, cancelled and unknown outcomes. A dispatch timeout keeps the
-    /// data error and timings. Only errors before dispatch return `Err`.
+    /// data error, timings and receipt. Only errors before dispatch, including
+    /// a failed identity check, return `Err`.
     pub async fn execute_command_report(&self, query: Query) -> Result<CommandReport, Error> {
         if self.config.terminal_policy.strategy == TerminalStrategy::InBand {
             return Err(Error::Unsupported);
@@ -919,7 +944,18 @@ impl AntalyaClient {
             queued: started.elapsed(),
             ..ExecutionMetrics::default()
         };
+        let principal = self.current_principal(deadline, &mut metrics).await?;
         let (query, nonce, log_since) = tracked(self.scoped(&query));
+        let mut receipt = RecoveryReceipt::restore(
+            self.config.endpoint.clone(),
+            query.id.clone(),
+            nonce,
+            principal,
+        )?;
+        receipt.log_since = log_since;
+        if Instant::now() >= deadline {
+            return Err(Error::at(Phase::Data, Cause::Timeout));
+        }
         let result = timed(
             &mut metrics.data_poll,
             complete_before(
@@ -929,34 +965,36 @@ impl AntalyaClient {
             ),
         )
         .await;
-        match result {
-            Err(error) => {
-                metrics.last_error = Some(error);
-                metrics.total = started.elapsed();
-                return Ok(CommandReport {
-                    outcome: Outcome::Unknown,
-                    metrics,
-                });
-            }
-            Ok(Err(e)) => metrics.last_error = Some(Error::from_upstream(Phase::Data, &e)),
-            Ok(Ok(())) => (),
-        }
-        if metrics
-            .last_error
-            .is_some_and(|error| error.is_pre_execution_refusal())
+        metrics.last_error = match result {
+            Err(error) => Some(error),
+            Ok(Err(error)) => Some(Error::from_upstream(Phase::Data, &error)),
+            Ok(Ok(())) => None,
+        };
+        // Keep the original data error if there is no time for observation.
+        let outcome = if Instant::now() >= deadline
+            || metrics
+                .last_error
+                .is_some_and(|error| error.is_pre_execution_refusal())
         {
-            metrics.total = started.elapsed();
-            return Ok(CommandReport {
-                outcome: Outcome::Unknown,
-                metrics,
-            });
-        }
-        // Transport failure cannot establish whether command side effects ran.
-        let (outcome, _) = self
-            .terminal_until(&query.id, &nonce, deadline, &mut metrics, None, log_since)
-            .await;
+            Outcome::Unknown
+        } else {
+            self.terminal_until(
+                receipt.query_id(),
+                receipt.marker(),
+                deadline,
+                &mut metrics,
+                Some(receipt.principal()),
+                receipt.log_since(),
+            )
+            .await
+            .0
+        };
         metrics.total = started.elapsed();
-        Ok(CommandReport { outcome, metrics })
+        Ok(CommandReport {
+            receipt,
+            outcome,
+            metrics,
+        })
     }
     async fn bounded_response_until(
         &self,

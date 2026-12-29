@@ -10,7 +10,7 @@ use tokio::time::Instant;
 /// An unknown effect requires reconciliation before any retry.
 #[derive(Clone, Debug)]
 pub enum CommandError {
-    /// Local configuration or admission prevented dispatch.
+    /// Configuration, admission or identity verification prevented dispatch.
     BeforeDispatch(Error),
     /// Terminal evidence proves failure.
     Failed(Box<CommandReport>),
@@ -77,6 +77,7 @@ impl PreparedCommand {
             return Err(Error::at(Phase::Data, Cause::Timeout));
         }
         Ok(CommandExecution {
+            receipt: self.recovery_receipt()?,
             prepared: self.prepared,
             dispatched: false,
         })
@@ -111,19 +112,21 @@ impl ReadyCommand {
 
 /// Owns one command attempt and its admission until remote termination is proven.
 /// Cancelling a borrowed `run` future leaves this owner available for reconciliation.
-/// Dropping an unresolved dispatched attempt quarantines its slot until
-/// [`AntalyaClient::release_quarantined`] receives matching terminal evidence.
+/// Dropping an unresolved dispatched attempt quarantines its slot. Recover it
+/// with [`AntalyaClient::release_quarantined`] after terminal proof or, when the
+/// host has independently ruled out execution, [`AntalyaClient::release_quarantined_after_fence`].
 /// After process loss the host must reconcile durable receipts before recreating
 /// admission or issuing new attempts; a new client alone does not make retries safe.
 #[must_use]
 pub struct CommandExecution {
+    receipt: RecoveryReceipt,
     prepared: PreparedExecution,
     dispatched: bool,
 }
 
 impl CommandExecution {
     pub fn recovery_receipt(&self) -> Result<RecoveryReceipt, Error> {
-        self.prepared.recovery_receipt()
+        Ok(self.receipt.clone())
     }
 
     pub fn report(&self) -> CommandReport {
@@ -133,6 +136,7 @@ impl CommandExecution {
             metrics.total = execution.started.elapsed();
         }
         CommandReport {
+            receipt: self.receipt.clone(),
             outcome: execution.outcome,
             metrics,
         }
@@ -236,7 +240,7 @@ impl Drop for CommandExecution {
             )
             && let Some(permit) = self.prepared.execution.permit.take()
         {
-            self.prepared.execution.quarantine(permit);
+            self.prepared.execution.quarantine(&self.receipt, permit);
         }
     }
 }

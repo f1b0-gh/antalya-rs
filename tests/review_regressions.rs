@@ -48,8 +48,11 @@ impl RejectedServer {
                 let request = String::from_utf8_lossy(&request[..count]).into_owned();
                 let control =
                     request.contains("system.query_log") || request.contains("SYSTEM FLUSH LOGS");
+                let identity = request.contains("currentUser() AS principal");
                 recorded.lock().unwrap().push(request);
-                let (status, body) = if control {
+                let (status, body) = if identity {
+                    (200, r#"{"data":[{"principal":"fixture"}]}"#)
+                } else if control {
                     (
                         200,
                         r#"{"data":[{"starts":0,"finishes":0,"errors":0,"cancelled":0}]}"#,
@@ -216,8 +219,9 @@ async fn command_settings_refusal_retains_diagnostics_without_polling() {
         report.metrics.last_error.unwrap().cause(),
         Some(Cause::ServerResponse(Some(164)))
     );
-    assert_eq!(report.metrics.control_requests, 0);
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(report.metrics.control_requests, 1);
+    assert_eq!(report.receipt.query_id(), "command-refusal");
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -231,6 +235,13 @@ fn command_success_requires_terminal_proof_even_after_a_lost_reply() {
         (Outcome::Running, Err(Error::Unconfirmed)),
     ] {
         let mut report = CommandReport {
+            receipt: antalya_rs::RecoveryReceipt::restore(
+                Endpoint::parse("https://example.test/").unwrap(),
+                "test-command".into(),
+                uuid::Uuid::new_v4().to_string(),
+                "fixture".into(),
+            )
+            .unwrap(),
             outcome,
             metrics: ExecutionMetrics::default(),
         };

@@ -121,6 +121,7 @@ impl Drop for Driver {
 /// before admit(). Dropping this value releases local admission without a query.
 #[must_use]
 pub struct ReadyExecution {
+    receipt: RecoveryReceipt,
     execution: Execution,
     sender: http1::SendRequest<reqwest::Body>,
     request: Request<reqwest::Body>,
@@ -148,16 +149,7 @@ impl PreparedExecution {
         let runtime = tokio::runtime::Handle::try_current().map_err(TransportError::Runtime)?;
         let execution = self.execution;
         check_deadline(execution.deadline)?;
-        // Also require the bounded, principal-bound receipt for this API.
-        RecoveryReceipt::validate_parts(
-            &execution.client.config.endpoint,
-            &execution.query.id,
-            &execution.nonce,
-            execution
-                .principal
-                .as_deref()
-                .ok_or(Error::InvalidRequest)?,
-        )?;
+        let receipt = execution.receipt()?;
         let request = match operation {
             WireOperation::Arrow => {
                 let mut request = execution
@@ -214,6 +206,7 @@ impl PreparedExecution {
             .map_err(TransportError::Http)?;
         check_deadline(execution.deadline)?;
         Ok(ReadyExecution {
+            receipt,
             execution,
             sender,
             request,
@@ -233,7 +226,7 @@ impl ReadyExecution {
             .map_err(TransportError::Receiver)
     }
     pub fn recovery_receipt(&self) -> Result<RecoveryReceipt, Error> {
-        self.execution.receipt()
+        Ok(self.receipt.clone())
     }
 
     /// Admit exactly once to the ready transport before returning. No I/O is
@@ -263,6 +256,7 @@ impl ReadyExecution {
         let read_timer =
             crate::read_timeout::ReadTimer::new(self.execution.client.config.read_timeout);
         Ok(AdmittedResponse {
+            receipt: self.receipt,
             read_timer,
             execution: self.execution,
             driver: self.driver,
@@ -307,6 +301,7 @@ impl ResponseChunk {
 /// Dropping without terminal proof quarantines the original client's active slot.
 #[must_use]
 pub struct AdmittedResponse {
+    receipt: RecoveryReceipt,
     read_timer: crate::read_timeout::ReadTimer,
     execution: Execution,
     driver: Driver,
@@ -323,7 +318,7 @@ pub struct AdmittedResponse {
 }
 impl AdmittedResponse {
     pub fn recovery_receipt(&self) -> Result<RecoveryReceipt, Error> {
-        self.execution.receipt()
+        Ok(self.receipt.clone())
     }
     pub fn wire_bytes(&self) -> u64 {
         self.received
@@ -515,7 +510,7 @@ impl Drop for AdmittedResponse {
             && let Some(permit) = self.permit.take()
         {
             self.discard();
-            self.execution.quarantine(permit);
+            self.execution.quarantine(&self.receipt, permit);
         }
     }
 }

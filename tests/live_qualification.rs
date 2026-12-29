@@ -446,6 +446,11 @@ async fn duplicate_database_creation_is_a_confirmed_command_failure() {
     );
     let report = error.report().unwrap();
     assert_eq!(report.outcome, Outcome::Failed);
+    assert_ne!(first.receipt.marker(), report.receipt.marker());
+    assert_eq!(
+        client.confirm_termination(&report.receipt).await.unwrap(),
+        antalya_rs::RemoteTermination::Failed
+    );
     assert!(report.metrics.polls > 0);
     assert_eq!(
         report.metrics.last_error.unwrap().cause(),

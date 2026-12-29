@@ -85,9 +85,6 @@ fn validate(
     if let Some(values) = field.custom_metadata() {
         budget.metadata(values.iter())?;
     }
-    if field.type_().is_none() {
-        return Err(DecodeError::Schema);
-    }
     if let Some(dictionary) = field.dictionary()
         && (!dictionary.indexType().is_some_and(integer)
             || dictionary.dictionaryKind() != arrow_ipc::DictionaryKind::DenseArray)
@@ -97,6 +94,8 @@ fn validate(
     let children = field.children();
     let count = children.map_or(0, |values| values.len());
     use arrow_ipc::Type as T;
+    // The generated FlatBuffers verifier skips the union value for unknown
+    // tags. Match the tag before touching any type payload, even its offset.
     let (valid, arity) = match field.type_type() {
         T::Null
         | T::Bool
@@ -250,7 +249,7 @@ fn validate(
         }
         _ => return Err(DecodeError::Schema),
     };
-    if !valid || arity.is_some_and(|expected| count != expected) {
+    if !valid || field.type_().is_none() || arity.is_some_and(|expected| count != expected) {
         return Err(DecodeError::Schema);
     }
     if let Some(children) = children {

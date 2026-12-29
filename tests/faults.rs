@@ -39,6 +39,35 @@ fn ipc(format: Format) -> Vec<u8> {
     }
     bytes
 }
+fn read_request(socket: &mut std::net::TcpStream) -> String {
+    socket.set_nodelay(true).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut request = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let size = socket.read(&mut chunk).unwrap();
+        assert_ne!(size, 0);
+        request.extend_from_slice(&chunk[..size]);
+        if let Some(end) = request.windows(4).position(|x| x == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&request[..end]);
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|x| x.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    String::from_utf8(request).unwrap()
+}
+
 fn fixture(
     body: Vec<u8>,
     count: usize,
@@ -54,32 +83,7 @@ fn fixture(
         let mut execution_marker = String::new();
         for (index, connection) in listener.incoming().take(count).enumerate() {
             let mut socket = connection.unwrap();
-            socket.set_nodelay(true).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            loop {
-                let size = socket.read(&mut chunk).unwrap();
-                assert_ne!(size, 0);
-                request.extend_from_slice(&chunk[..size]);
-                if let Some(end) = request.windows(4).position(|x| x == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&request[..end]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|x| x.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= end + 4 + length {
-                        break;
-                    }
-                }
-            }
-            let request = String::from_utf8(request).unwrap();
+            let request = read_request(&mut socket);
             let lower = request.to_ascii_lowercase();
             assert!(lower.contains("authorization: bearer token\r\n"));
             assert!(!lower.contains("x-clickhouse-user"));
@@ -501,33 +505,36 @@ async fn upstream_database_is_resolved_once_without_duplicate_url_keys() {
 #[tokio::test]
 async fn identity_and_data_share_one_operation_deadline() {
     use antalya_rs::{AuthorizationContext, AuthorizedRequest};
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint =
         Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
             .unwrap();
     let target = endpoint.clone();
-    let task = std::thread::spawn(move || {
-        for (i, connection) in listener.incoming().take(2).enumerate() {
-            let mut stream = connection.unwrap();
+    // Each phase fits the deadline on its own. Leave scheduling headroom
+    // for the second request and bound the wait if it never arrives.
+    let task = tokio::spawn(async move {
+        for i in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 16384];
-            assert!(stream.read(&mut request).unwrap() > 0);
-            std::thread::sleep(Duration::from_millis(120));
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            tokio::time::sleep(Duration::from_millis(1200)).await;
             let response = if i == 0 {
                 br#"{"data":[{"principal":"reader"}]}"#.to_vec()
             } else {
                 ipc(Format::ArrowStream)
             };
-            let _ = write!(
-                stream,
+            let headers = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 response.len()
             );
-            let _ = stream.write_all(&response);
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = stream.write_all(&response).await;
         }
     });
     let client = AntalyaClient::new(
         Config::new(endpoint, Credentials::bearer("token").unwrap())
-            .timeout(Duration::from_millis(200)),
+            .timeout(Duration::from_secs(2)),
     )
     .unwrap();
     let request = AuthorizedRequest::new(
@@ -545,7 +552,10 @@ async fn identity_and_data_share_one_operation_deadline() {
         matches!(execution.next_batch().await, Err(error) if error.kind() == ErrorKind::Timeout)
     );
     assert_eq!(execution.outcome(), Outcome::Unknown);
-    task.join().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("both requests must reach the fixture")
+        .unwrap();
 }
 #[tokio::test]
 async fn query_finish_cannot_validate_missing_schema_or_lost_whole_batches() {
@@ -613,7 +623,7 @@ async fn cancellation_race_cannot_turn_undrained_results_into_success() {
 #[tokio::test]
 async fn successful_http_reply_cannot_hide_a_failed_command() {
     for strict in [true, false] {
-        let (client, task) = fixture(Vec::new(), 3, FAILED, false);
+        let (client, task) = command_fixture(b"", "200 OK", FAILED);
         let query = Query::new("CREATE DATABASE demo", "late-ddl-failure").unwrap();
         let report = if strict {
             let error = client.execute_command(query).await.unwrap_err();
@@ -629,42 +639,67 @@ async fn successful_http_reply_cannot_hide_a_failed_command() {
     }
 }
 
+fn command_fixture(
+    body: &'static [u8],
+    status: &'static str,
+    terminal: &'static str,
+) -> (AntalyaClient, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
+    let task = std::thread::spawn(move || {
+        let mut marker = String::new();
+        for (i, connection) in listener.incoming().take(4).enumerate() {
+            let mut stream = connection.unwrap();
+            let request = read_request(&mut stream);
+            let response = match i {
+                0 => {
+                    assert!(request.contains("currentUser() AS principal"));
+                    br#"{"data":[{"principal":"fixture"}]}"#.as_slice()
+                }
+                1 => {
+                    assert!(!request.contains("FORMAT"));
+                    marker = request
+                        .split("log_comment=")
+                        .nth(1)
+                        .unwrap()
+                        .split(['&', ' '])
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    body
+                }
+                2 => b"".as_slice(),
+                _ => {
+                    assert!(request.contains(&format!("param_nonce={marker}")));
+                    assert!(request.contains("param_principal=fixture"));
+                    terminal.as_bytes()
+                }
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                if i == 1 { status } else { "200 OK" },
+                response.len()
+            )
+            .unwrap();
+            stream.write_all(response).unwrap();
+        }
+    });
+    let client = AntalyaClient::new(
+        Config::new(endpoint, Credentials::bearer("token").unwrap())
+            .timeout(Duration::from_secs(2)),
+    )
+    .unwrap();
+    (client, task)
+}
+
 #[tokio::test]
 async fn command_transport_errors_require_terminal_evidence() {
     for terminal in [SUCCESS, FAILED, CANCELLED, UNKNOWN] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint =
-            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
-                .unwrap();
-        let task = std::thread::spawn(move || {
-            for (i, connection) in listener.incoming().take(3).enumerate() {
-                let mut stream = connection.unwrap();
-                let mut request = [0; 16384];
-                let n = stream.read(&mut request).unwrap();
-                assert!(n > 0);
-                if i == 0 {
-                    assert!(!String::from_utf8_lossy(&request[..n]).contains("FORMAT"));
-                }
-                let response = match i {
-                    0 => b"intermediary disconnected".as_slice(),
-                    1 => b"".as_slice(),
-                    _ => terminal.as_bytes(),
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    if i == 0 { "502 Bad Gateway" } else { "200 OK" },
-                    response.len()
-                )
-                .unwrap();
-                stream.write_all(response).unwrap();
-            }
-        });
-        let client = AntalyaClient::new(
-            Config::new(endpoint, Credentials::bearer("token").unwrap())
-                .timeout(Duration::from_secs(2)),
-        )
-        .unwrap();
+        let (client, task) =
+            command_fixture(b"intermediary disconnected", "502 Bad Gateway", terminal);
         let result = client
             .execute_command(Query::new("CREATE DATABASE demo", "command-1").unwrap())
             .await;

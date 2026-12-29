@@ -5,12 +5,14 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '17 7 * * 1'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -24,6 +26,7 @@ env:
 
 jobs:
   rust:
+    if: github.event_name != 'schedule'
     name: Tests (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -66,6 +69,7 @@ jobs:
           ./cargo-audit audit --file "$GITHUB_WORKSPACE/Cargo.lock"
 
   quality:
+    if: github.event_name != 'schedule'
     name: Format, Clippy, docs and package
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -77,7 +81,7 @@ jobs:
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy
-      - name: Check Arrow and ClickHouse dependency alignment
+      - name: Check Arrow, LZ4 and ClickHouse dependency alignment
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -93,6 +97,12 @@ jobs:
                       assert version == arrow_pin, f"{name} must use {arrow_pin}"
           arrow = [p for p in packages if p["name"].startswith("arrow-")]
           assert arrow and {p["version"] for p in arrow} == {arrow_pin[1:]}, "mixed or unqualified Arrow versions in Cargo.lock"
+          # LZ4 preflight and Arrow's subsequent decode must share the same implementation.
+          lz4 = [p for p in packages if p["name"] == "lz4_flex"]
+          assert len(lz4) == 1, "expected one shared lz4_flex in Cargo.lock"
+          for name in ("antalya-rs", "arrow-ipc"):
+              parent, = (p for p in packages if p["name"] == name)
+              assert "lz4_flex" in parent["dependencies"], f"{name} must use the shared lz4_flex"
           for name in ("clickhouse",):
               pin = manifest["dependencies"][name]["version"]
               assert pin.startswith("="), f"{name} must have an exact qualified pin"
@@ -116,6 +126,7 @@ jobs:
         run: cargo package --registry crates-io --locked --all-features
 
   server:
+    if: github.event_name != 'schedule'
     name: Server (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30

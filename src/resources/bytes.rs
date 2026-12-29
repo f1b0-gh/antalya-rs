@@ -287,11 +287,10 @@ mod tests {
             .unwrap();
         let waiting = pool.reserve(8, Ownership::Active, false, deadline());
         tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut waiting)
-                .await
-                .is_err()
-        );
+        // Start the retention timer without racing it against a shorter
+        // timer on a busy executor. The reservation must be pending now.
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
         drop(retained);
         // Still blocked by an active read, but no longer by retained output.
         assert!(

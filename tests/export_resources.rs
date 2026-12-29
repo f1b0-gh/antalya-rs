@@ -336,3 +336,83 @@ async fn exports_reject_excessive_declared_expansion_before_arrow_decodes() {
         }
     }
 }
+
+#[tokio::test]
+async fn exports_require_expansion_capacity_even_when_requesting_plain_ipc() {
+    use antalya_rs::{Cause, ExecutionLimits, Phase, ResourceLimits};
+    let cap = 64 * 1024;
+    for format in [Format::Arrow, Format::ArrowStream] {
+        let minimum = 2 * cap + 512 * 1024 + if format == Format::Arrow { cap } else { 0 };
+        let body = encoded_export(format, Some(arrow_ipc::CompressionType::LZ4_FRAME));
+        let server = support::Server::new(body, 128, false, 200);
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("result.arrow");
+        for budget in [minimum - 1, minimum] {
+            let client = AntalyaClient::new(
+                Config::new(
+                    server.endpoint.clone(),
+                    Credentials::bearer("token").unwrap(),
+                )
+                .execution_limits(ExecutionLimits::default().max_batch_bytes(cap))
+                .resources(ResourceLimits::default().max_retained_bytes(budget)),
+            )
+            .unwrap();
+            let result = client
+                .export(
+                    Query::new("SELECT v", "export-capacity").unwrap(),
+                    format,
+                    &destination,
+                    ExportOptions::default(),
+                )
+                .await;
+            if budget < minimum {
+                let error = result.unwrap_err();
+                assert_eq!(error.phase(), Some(Phase::Validation));
+                assert_eq!(error.cause(), Some(Cause::Capacity));
+                assert!(server.requests.lock().unwrap().is_empty());
+                assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+            } else {
+                assert_eq!(result.unwrap().rows, 128);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn validation_shares_the_full_reservation_with_retained_batches() {
+    use antalya_rs::{Cause, ExecutionLimits, ResourceLimits};
+    let cap = 64 * 1024;
+    let bytes = encoded_export(Format::ArrowStream, None);
+    let server = support::Server::new(bytes, 128, false, 200);
+    let client = AntalyaClient::new(
+        Config::new(
+            server.endpoint.clone(),
+            Credentials::bearer("token").unwrap(),
+        )
+        .execution_limits(ExecutionLimits::default().max_batch_bytes(cap))
+        .resources(ResourceLimits::default().max_retained_bytes(2 * cap + 512 * 1024))
+        .capacity_wait_timeout(Duration::ZERO),
+    )
+    .unwrap();
+    let mut read = client
+        .fetch_arrow(Query::new("SELECT v", "retained").unwrap())
+        .await
+        .unwrap();
+    let batch = read.next_batch().await.unwrap().unwrap();
+    drop(read);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("result.arrow");
+    let export = |id| {
+        client.export(
+            Query::new("SELECT v", id).unwrap(),
+            Format::ArrowStream,
+            &path,
+            ExportOptions::default(),
+        )
+    };
+    let error = export("blocked").await.unwrap_err();
+    assert_eq!(error.cause(), Some(Cause::CapacityTimeout));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    drop(batch);
+    assert_eq!(export("released").await.unwrap().rows, 128);
+}

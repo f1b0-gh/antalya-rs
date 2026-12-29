@@ -1,19 +1,38 @@
-# Migrating from 0.1 to 0.2
+# Migrating to 0.3
 
-Version 0.2.0 is a GitHub-only release. Replace the registry dependency in
-your application's `Cargo.toml` with the tagged Git source.
+Version 0.3.0 is a GitHub-only release. Update the Git tag or replace the
+registry dependency in your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-antalya-rs = { git = "https://github.com/f1b0-gh/antalya-rs.git", tag = "v0.2.0" }
+antalya-rs = { git = "https://github.com/f1b0-gh/antalya-rs.git", tag = "v0.3.0" }
 ```
 
 If you use a path dependency, check out the tag and update any version
-requirement to match 0.2.0. Refresh your
+requirement to match 0.3.0. Refresh your
 application lockfile and check your application with its normal features.
 See the [client guide](client.md) for the full execution contracts.
 
-## Command results
+## Changes since 0.2
+
+`CommandReport` gains a required `receipt: RecoveryReceipt` field. Update
+exhaustive patterns to include `..` and provide an authentic receipt when
+constructing a report. Both direct command methods issue one additional
+`SELECT currentUser() AS principal` before dispatch, within the original timeout.
+An identity failure returns a pre-dispatch error. Allow that query in access
+policies and test fixtures. See [receipt recovery](client.md#commands-and-durable-side-effects).
+
+Export validation also has a [larger memory reservation](client.md#validated-ipc-exports).
+Check custom byte budgets before upgrading. The default budget fits either format.
+
+## Upgrading from 0.1.1
+
+The changes below also apply if you are upgrading directly from 0.1.1.
+A registry update alone leaves 0.1.1 callers on the old behavior. Check the
+resolved source in your application's lockfile. On 0.1.1, enforce HTTPS before
+parsing the endpoint and check the command outcome even when `await?` succeeds.
+
+### Command results
 
 `execute_command` returns `Result<CommandReport, CommandError>`. Only a
 confirmed success reaches the `Ok` branch. Change functions that propagate
@@ -22,7 +41,7 @@ the old `Error` to handle `CommandError` or wrap it in your application error.
 | Result | Meaning | Caller action |
 | --- | --- | --- |
 | `Ok(report)` | Confirmed success | Use the report for metrics. |
-| `BeforeDispatch(error)` | The client refused the operation locally. | Check configuration and admission. |
+| `BeforeDispatch(error)` | The command was never sent. | Check configuration, admission and identity verification. |
 | `Failed(report)` | The server reported failure. | Inspect the report and reconcile any partial effects. |
 | `Cancelled(report)` | Cancellation was confirmed. | Account for any effects before resubmitting. |
 | `Unknown(report)` | The reply or terminal proof was inconclusive. | Reconcile before considering any retry. |
@@ -34,7 +53,7 @@ Calling the other API after a timeout could repeat a side effect. For
 durable recovery, [prepare the command](client.md#commands-and-durable-side-effects)
 and persist its receipt before dispatch.
 
-## Endpoints and features
+### Endpoints and features
 
 `Endpoint::parse` requires HTTPS, including for loopback hosts. The default
 features include `tls` and `arrow`. If you disable default features, select
@@ -43,7 +62,7 @@ HTTP, explicitly call `Endpoint::parse_insecure_http`. This also applies
 when restoring a receipt. Keep the decision in trusted configuration.
 Never fall back to cleartext after a parsing or connection failure.
 
-## Configuration
+### Configuration
 
 Replace external struct literals for `ResourceLimits`, `ExecutionLimits`,
 `PoolOptions`, `TerminalPolicy` and `ExportOptions` with `default()` and
@@ -64,7 +83,7 @@ let limits = ExecutionLimits::default()
 As before, `AntalyaClient::new` validates the combined settings. See
 [resource limits](client.md#resource-limits-and-diagnostics) for the budgets.
 
-## Decisions retained in 0.2
+## Compatibility decisions
 
 | Area | Recommendation | Reason |
 | --- | --- | --- |
@@ -73,4 +92,4 @@ As before, `AntalyaClient::new` validates the combined settings. See
 | Remote work | Keep server timeouts explicit and require evidence before returning quarantined capacity. | A server may restrict settings. Dropping a future gives no assurance that the server stopped. |
 | Completion cost | Keep `FlushFirst` until representative latency and request counts are measured. | `ObserveOnly` depends on asynchronous log visibility. `InBand` requires a compatible server and covers only high-level Arrow reads. |
 | Dependencies | Test a compatible ClickHouse range first. Keep exact Arrow alignment until both ends of a proposed range pass consumer and IPC checks. | Public Arrow types and the guarded decoder depend on the resolved versions. The current [qualification matrix](testing.md#arrow-compatibility) enforces exact pins. |
-| Compiler floor | Test older Rust versions against all four feature combinations before lowering the minimum. | A lower minimum expands support independently of the 0.2 API changes. |
+| Compiler floor | Test older Rust versions against all four feature combinations before lowering the minimum. | A lower minimum expands support independently of the API changes. |

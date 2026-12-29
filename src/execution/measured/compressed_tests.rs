@@ -113,7 +113,8 @@ fn first_payload(bytes: &[u8]) -> usize {
 fn hostile_expansion_prefixes_are_rejected_before_decode() {
     let (_, original) = encoded(Some(CompressionType::ZSTD));
     let start = first_payload(&original);
-    for size in [-2i64, i64::MAX, 131073] {
+    // 8193 would leave one trailing byte after the 2048 Int32 values.
+    for size in [-2i64, i64::MAX, 131073, 8193] {
         let mut bytes = original.clone();
         bytes[start..start + 8].copy_from_slice(&size.to_le_bytes());
         let mut input = Buffer::from(bytes);
@@ -128,8 +129,9 @@ fn hostile_expansion_prefixes_are_rejected_before_decode() {
 fn lying_but_bounded_expansion_is_rejected_by_arrow() {
     let (_, mut bytes) = encoded(Some(CompressionType::ZSTD));
     let start = first_payload(&bytes);
-    // Int32 data needs 8192 bytes. 8193 passes layout minimums but is a lie.
-    bytes[start..start + 8].copy_from_slice(&8193i64.to_le_bytes());
+    // One extra whole Int32 passes layout checks. Arrow must still verify
+    // that the codec actually produces the declared number of bytes.
+    bytes[start..start + 8].copy_from_slice(&8196i64.to_le_bytes());
     let mut input = Buffer::from(bytes);
     let mut guard = Guard::new(131072);
     let mut decoder = StreamDecoder::new();

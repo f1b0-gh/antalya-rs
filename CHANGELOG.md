@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0 (2026-12-29)
+
+Install this GitHub-only release from [tag v0.3.0](https://github.com/f1b0-gh/antalya-rs/tree/v0.3.0).
+
+- **Breaking change.** Every `CommandReport` now carries a `RecoveryReceipt`.
+  Direct commands verify the principal before dispatch. See the
+  [migration notes](docs/compatibility.md#changes-since-02) for callers
+  constructing reports or counting control requests.
+- A host that independently rules out further execution can
+  [recover a quarantined slot](docs/client.md#admitted-arrow-decoding)
+  without a query-log record. An unknown effect stays unknown.
+- Both [export formats](docs/client.md#validated-ipc-exports) budget for compressed
+  responses even when requesting plain IPC. Files also reserve the footer.
+- Fixed two panics on malformed IPC data. The shared validator rejects unknown
+  field types and partial elements in typed buffers before Arrow decodes them.
+- Added deterministic mutation tests and a [libFuzzer target](docs/testing.md#fuzzing-ipc-exports)
+  for full export validation. CI checks the shared LZ4 dependency and runs
+  the RustSec audit weekly.
+
 ## 0.2.0 (2026-12-29)
 
 Install this GitHub-only release from [tag v0.2.0](https://github.com/f1b0-gh/antalya-rs/tree/v0.2.0).

@@ -132,6 +132,33 @@ async fn admission_sends_without_polling_response_and_drop_quarantines_slot() ->
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_before_first_write_can_be_released_after_external_fencing() -> Result<()> {
+    let server = Server::new(stream(0), 0, false, 200);
+    let pool = client(&server, Duration::from_secs(3))?;
+    let ready = pool
+        .prepare_authorized_arrow(request(&server)?)
+        .await?
+        .ready_transport()
+        .await?;
+    let receipt = ready.recovery_receipt()?;
+    // The dedicated driver cannot run between admission and abort on this
+    // runtime. Production callers must independently exclude delayed delivery.
+    drop(ready.admit()?);
+    assert!(
+        pool.prepare_authorized_arrow(request(&server)?)
+            .await
+            .is_err()
+    );
+    let observer = pool.with_bearer("refreshed")?;
+    assert!(observer.release_quarantined_after_fence(&receipt));
+    assert!(!pool.release_quarantined_after_fence(&receipt));
+    drop(pool.prepare_authorized_arrow(request(&server)?).await?);
+    assert_eq!(count(&server, "SELECT v")?, 0);
+    assert_eq!(count(&server, "system.query_log")?, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn preparation_drop_and_expired_admission_send_no_data() -> Result<()> {
     let server = Server::new(stream(0), 0, false, 200);
