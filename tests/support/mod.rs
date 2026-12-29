@@ -18,9 +18,11 @@ impl Server {
     pub fn new(body: Vec<u8>, result_rows: u64, missing_first: bool, flush_status: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let endpoint =
-            antalya_rs::Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap()))
-                .unwrap();
+        let endpoint = antalya_rs::Endpoint::parse_insecure_http(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
         let stop = Arc::new(AtomicBool::new(false));

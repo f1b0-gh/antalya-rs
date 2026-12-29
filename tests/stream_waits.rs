@@ -22,14 +22,8 @@ fn config(server: &Server) -> Config {
 
 fn bounded(config: Config) -> Config {
     config
-        .resources(ResourceLimits {
-            max_retained_bytes: 64 * 1024,
-            ..ResourceLimits::default()
-        })
-        .execution_limits(ExecutionLimits {
-            max_batch_bytes: 64 * 1024,
-            ..ExecutionLimits::default()
-        })
+        .resources(ResourceLimits::default().max_retained_bytes(64 * 1024))
+        .execution_limits(ExecutionLimits::default().max_batch_bytes(64 * 1024))
 }
 
 #[tokio::test]
@@ -80,7 +74,8 @@ impl StalledServer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint =
-            Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
         let (stop, stopped) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             for request_index in 0..=usize::from(identity) {
@@ -104,7 +99,20 @@ impl StalledServer {
                 let mut bytes = Vec::new();
                 let mut chunk = [0; 4096];
                 loop {
-                    let n = socket.read(&mut chunk).unwrap();
+                    // A client deadline can expire after connect and before
+                    // dispatch. Only tolerate a stalled socket during teardown.
+                    let n = match socket.read(&mut chunk) {
+                        Ok(n) => n,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) && stopped.try_recv().is_ok() =>
+                        {
+                            return;
+                        }
+                        Err(error) => panic!("read request: {error}"),
+                    };
                     if n == 0 {
                         return;
                     }
@@ -183,10 +191,7 @@ async fn cancelled_plain_and_framed_reads_preserve_inactivity_deadlines() {
             )
             .timeout(Duration::from_secs(2))
             .read_timeout(Duration::from_millis(100))
-            .terminal_policy(TerminalPolicy {
-                strategy,
-                ..TerminalPolicy::default()
-            }),
+            .terminal_policy(TerminalPolicy::default().strategy(strategy)),
         )
         .unwrap();
         let mut execution = client
@@ -384,10 +389,7 @@ async fn error_prefix_progress_resets_read_timer_and_survives_cancelled_framed_p
             )
             .timeout(Duration::from_secs(2))
             .read_timeout(Duration::from_millis(100))
-            .terminal_policy(TerminalPolicy {
-                strategy: TerminalStrategy::InBand,
-                ..TerminalPolicy::default()
-            }),
+            .terminal_policy(TerminalPolicy::default().strategy(TerminalStrategy::InBand)),
         )
         .unwrap();
         let error = if framed {
@@ -469,7 +471,8 @@ impl SlowQueries {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint =
-            Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
         let (arrived_tx, arrived) = tokio::sync::mpsc::channel(requests);
         let (release, gate) = tokio::sync::watch::channel(false);
         let body = std::sync::Arc::new(stream(1));
@@ -603,14 +606,8 @@ async fn cancelled_raw_reads_release_reservations_before_switching_to_ipc() {
             server.endpoint.clone(),
             Credentials::bearer("token").unwrap(),
         )
-        .resources(ResourceLimits {
-            max_retained_bytes: 3 * 64 * 1024 + 8,
-            ..ResourceLimits::default()
-        })
-        .execution_limits(ExecutionLimits {
-            max_batch_bytes: 64 * 1024,
-            ..ExecutionLimits::default()
-        }),
+        .resources(ResourceLimits::default().max_retained_bytes(3 * 64 * 1024 + 8))
+        .execution_limits(ExecutionLimits::default().max_batch_bytes(64 * 1024)),
     )
     .unwrap();
     let mut readers = Vec::new();
@@ -665,4 +662,40 @@ async fn cancelled_raw_reads_release_reservations_before_switching_to_ipc() {
         );
     }
     (&mut server.task).await.unwrap();
+}
+
+#[tokio::test]
+async fn command_dispatch_timeout_keeps_diagnostics_for_both_apis() {
+    for retain_report in [false, true] {
+        let server = StalledServer::new();
+        let client = AntalyaClient::new(
+            Config::new(
+                server.endpoint.clone(),
+                Credentials::bearer("token").unwrap(),
+            )
+            .timeout(Duration::from_millis(150)),
+        )
+        .unwrap();
+        let command = Query::new("CREATE DATABASE pending", "wait-stall").unwrap();
+        let timeout = antalya_rs::Error::at(antalya_rs::Phase::Data, Cause::Timeout);
+        let report = if retain_report {
+            client.execute_command_report(command).await.unwrap()
+        } else {
+            let error = client.execute_command(command).await.unwrap_err();
+            assert!(matches!(error, antalya_rs::CommandError::Unknown(_)));
+            assert_eq!(
+                std::error::Error::source(&error)
+                    .unwrap()
+                    .downcast_ref::<antalya_rs::Error>(),
+                Some(&timeout)
+            );
+            error.report().unwrap().clone()
+        };
+        assert_eq!(report.outcome, Outcome::Unknown);
+        assert_eq!(report.metrics.last_error, Some(timeout));
+        assert_eq!(report.metrics.control_requests, 0);
+        assert!(report.metrics.data_poll > Duration::ZERO);
+        assert!(report.metrics.total >= report.metrics.data_poll);
+        assert_eq!(report.ensure_success(), Err(timeout));
+    }
 }

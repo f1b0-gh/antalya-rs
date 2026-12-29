@@ -24,7 +24,8 @@ impl RejectedServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint =
-            Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -99,6 +100,7 @@ async fn readonly_setting_refusal_returns_without_query_log_polling() {
         .unwrap();
     let error = execution.next_batch().await.unwrap_err();
     assert_eq!(error.cause(), Some(Cause::ServerResponse(Some(164))));
+    assert_eq!(execution.server_exception_code(), Some(164));
     assert_eq!(execution.outcome(), Outcome::Unknown);
     assert_eq!(execution.metrics().control_requests, 0);
     assert_eq!(server.requests.lock().unwrap().len(), 1);
@@ -202,10 +204,13 @@ async fn command_settings_refusal_retains_diagnostics_without_polling() {
         .timeout(Duration::from_millis(150)),
     )
     .unwrap();
-    let report = client
+    let error = client
         .execute_command(Query::new("CREATE DATABASE refused", "command-refusal").unwrap())
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(error, antalya_rs::CommandError::Unknown(_)));
+    assert!(!format!("{error:?}").contains("CREATE DATABASE"));
+    let report = error.report().unwrap();
     assert_eq!(report.outcome, Outcome::Unknown);
     assert_eq!(
         report.metrics.last_error.unwrap().cause(),
@@ -213,4 +218,30 @@ async fn command_settings_refusal_retains_diagnostics_without_polling() {
     );
     assert_eq!(report.metrics.control_requests, 0);
     assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn command_success_requires_terminal_proof_even_after_a_lost_reply() {
+    use antalya_rs::{CommandReport, Error, ExecutionMetrics};
+    for (outcome, expected) in [
+        (Outcome::Succeeded, Ok(())),
+        (Outcome::Failed, Err(Error::QueryFailed)),
+        (Outcome::Cancelled, Err(Error::QueryFailed)),
+        (Outcome::Unknown, Err(Error::Unconfirmed)),
+        (Outcome::Running, Err(Error::Unconfirmed)),
+    ] {
+        let mut report = CommandReport {
+            outcome,
+            metrics: ExecutionMetrics::default(),
+        };
+        assert_eq!(report.ensure_success(), expected);
+        report.metrics.last_error = Some(Error::Transport);
+        assert_eq!(
+            report.ensure_success(),
+            match outcome {
+                Outcome::Running | Outcome::Unknown => Err(Error::Transport),
+                _ => expected,
+            }
+        );
+    }
 }

@@ -8,16 +8,16 @@ use arrow_array::{Array, UInt64Array};
 use std::time::{Duration, Instant};
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
+    let endpoint = Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL")?)?;
     let credentials = Credentials::bearer(&std::env::var("ANTALYA_TEST_TOKEN")?)?;
     let base = Config::new(endpoint, credentials).timeout(Duration::from_secs(10));
-    let clients = [
-        AntalyaClient::new(base.clone())?,
-        AntalyaClient::new(base.terminal_policy(TerminalPolicy {
-            strategy: TerminalStrategy::ObserveFirst,
-            ..TerminalPolicy::default()
-        }))?,
-    ];
+    let clients =
+        [
+            AntalyaClient::new(base.clone())?,
+            AntalyaClient::new(base.terminal_policy(
+                TerminalPolicy::default().strategy(TerminalStrategy::ObserveFirst),
+            ))?,
+        ];
     for client in &clients {
         client.capabilities().await?;
     }

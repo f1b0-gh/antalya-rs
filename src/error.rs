@@ -281,7 +281,7 @@ impl Error {
     }
 }
 
-fn parse_server_code(digits: &[u8]) -> Option<u32> {
+pub(crate) fn parse_server_code(digits: &[u8]) -> Option<u32> {
     if digits.is_empty() || digits.len() > 10 {
         return None;
     }
@@ -293,7 +293,7 @@ fn parse_server_code(digits: &[u8]) -> Option<u32> {
     })
 }
 
-fn body_server_code(body: &[u8]) -> Option<u32> {
+pub(crate) fn body_server_code(body: &[u8]) -> Option<u32> {
     let remainder = body.strip_prefix(b"Code: ")?;
     let end = remainder.iter().take(11).position(|byte| *byte == b'.')?;
     parse_server_code(&remainder[..end])

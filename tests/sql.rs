@@ -22,7 +22,7 @@ fn builders_keep_values_out_of_sql_and_quote_identifiers() {
     let r = q
         .build_command_request(
             &reqwest::Client::new(),
-            &Endpoint::parse("http://localhost").unwrap(),
+            &Endpoint::parse_insecure_http("http://localhost").unwrap(),
             &Credentials::bearer("token").unwrap(),
         )
         .unwrap();
@@ -47,7 +47,7 @@ fn builders_keep_values_out_of_sql_and_quote_identifiers() {
         .unwrap()
         .build_request(
             &reqwest::Client::new(),
-            &Endpoint::parse("http://localhost").unwrap(),
+            &Endpoint::parse_insecure_http("http://localhost").unwrap(),
             &Credentials::bearer("token").unwrap(),
             Format::Json,
         )

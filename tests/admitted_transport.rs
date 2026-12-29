@@ -44,11 +44,11 @@ fn client(server: &Server, timeout: Duration) -> std::result::Result<AntalyaClie
     AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
             .timeout(timeout)
-            .resources(ResourceLimits {
-                max_active_queries: 1,
-                max_queued_queries: 0,
-                ..ResourceLimits::default()
-            }),
+            .resources(
+                ResourceLimits::default()
+                    .max_active_queries(1)
+                    .max_queued_queries(0),
+            ),
     )
 }
 fn request(server: &Server) -> std::result::Result<AuthorizedRequest, Error> {
@@ -93,6 +93,8 @@ async fn admission_sends_without_polling_response_and_drop_quarantines_slot() ->
     .await??;
     assert_eq!(count(&server, "SELECT v")?, 1);
     assert_eq!(count(&server, "system.query_log")?, 0);
+    let observed_early = client.observe_terminal(&receipt).await?;
+    assert!(!client.release_quarantined(&observed_early));
     drop(response);
     assert!(
         client
@@ -100,6 +102,33 @@ async fn admission_sends_without_polling_response_and_drop_quarantines_slot() ->
             .await
             .is_err()
     );
+    let other = antalya_rs::RecoveryReceipt::restore(
+        server.endpoint.clone(),
+        "different-query".into(),
+        receipt.marker().to_owned(),
+        receipt.principal().to_owned(),
+    )?;
+    let observer = client.with_bearer("refreshed")?;
+    let foreign = observer.observe_terminal(&other).await?;
+    assert!(!client.release_quarantined(&foreign));
+    assert!(
+        client
+            .prepare_authorized_arrow(request(&server)?)
+            .await
+            .is_err()
+    );
+    let proof = observer.observe_terminal(&receipt).await?;
+    assert!(observer.release_quarantined(&proof));
+    assert!(!client.release_quarantined(&proof));
+    let next = client.prepare_authorized_arrow(request(&server)?).await?;
+    assert!(
+        client
+            .prepare_authorized_arrow(request(&server)?)
+            .await
+            .is_err()
+    );
+    drop(next);
+    assert_eq!(count(&server, "SELECT v")?, 1);
     Ok(())
 }
 
@@ -206,11 +235,9 @@ async fn oversized_wire_response_poisoned_without_terminal_queries() -> Result<(
     let server = Server::new(stream(0), 0, false, 200);
     let client = AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("token")?).execution_limits(
-            ExecutionLimits {
-                max_batch_bytes: 8,
-                max_total_bytes: 8,
-                ..ExecutionLimits::default()
-            },
+            ExecutionLimits::default()
+                .max_batch_bytes(8)
+                .max_total_bytes(8),
         ),
     )?;
     let mut response = client
@@ -239,14 +266,8 @@ async fn cancelled_byte_wait_resumes_without_replaying_request() -> Result<()> {
     let client = AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
             .timeout(Duration::from_secs(3))
-            .resources(ResourceLimits {
-                max_retained_bytes: bytes,
-                ..ResourceLimits::default()
-            })
-            .execution_limits(ExecutionLimits {
-                max_batch_bytes: bytes,
-                ..ExecutionLimits::default()
-            }),
+            .resources(ResourceLimits::default().max_retained_bytes(bytes))
+            .execution_limits(ExecutionLimits::default().max_batch_bytes(bytes)),
     )?;
     let mut response = client
         .prepare_authorized_arrow(request(&server)?)
@@ -516,18 +537,18 @@ async fn ambiguous_exception_headers_and_partial_status_cannot_be_clean_eof() ->
 #[tokio::test]
 #[ignore = "requires the digest-pinned bearer fixture"]
 async fn live_admitted_transport_preserves_receipt_and_large_and_empty_arrow() -> Result<()> {
-    let endpoint = antalya_rs::Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL")?)?;
     let client = AntalyaClient::new(
         Config::new(
             endpoint.clone(),
             Credentials::bearer(&std::env::var("ANTALYA_TEST_TOKEN")?)?,
         )
         .timeout(Duration::from_secs(30))
-        .execution_limits(ExecutionLimits {
-            max_batch_bytes: 64 * 1024,
-            max_total_bytes: 1024 * 1024,
-            ..ExecutionLimits::default()
-        }),
+        .execution_limits(
+            ExecutionLimits::default()
+                .max_batch_bytes(64 * 1024)
+                .max_total_bytes(1024 * 1024),
+        ),
     )?;
     for rows in [0_u64, 100_000] {
         let request = AuthorizedRequest::new(

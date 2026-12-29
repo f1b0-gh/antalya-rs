@@ -10,11 +10,15 @@ use arrow_ipc::{
 use std::sync::Arc;
 
 fn encoded(codec: Option<CompressionType>) -> (RecordBatch, Vec<u8>) {
+    encoded_rows(codec, 2048)
+}
+
+fn encoded_rows(codec: Option<CompressionType>, rows: usize) -> (RecordBatch, Vec<u8>) {
     let batch = RecordBatch::try_from_iter(vec![
-        ("v", Arc::new(Int32Array::from(vec![1; 2048])) as ArrayRef),
+        ("v", Arc::new(Int32Array::from(vec![1; rows])) as ArrayRef),
         (
             "s",
-            Arc::new(StringArray::from(vec![Some("compressible value"); 2048])) as ArrayRef,
+            Arc::new(StringArray::from(vec![Some("compressible value"); rows])) as ArrayRef,
         ),
     ])
     .unwrap();
@@ -169,4 +173,50 @@ fn compressed_dictionary_values_keep_dictionary_validation() {
     guard.finish().unwrap();
     decoder.finish().unwrap();
     assert_eq!(actual, vec![expected]);
+}
+
+#[test]
+fn export_preflight_checks_actual_lz4_output_before_arrow_receives_the_frame() {
+    let (_, mut bytes) = encoded(Some(CompressionType::LZ4_FRAME));
+    let start = first_payload(&bytes);
+    assert_eq!(&bytes[start..start + 8], &8192_i64.to_le_bytes());
+    // An overstatement still meets the layout minimum. An understatement must
+    // stop decoding once the claimed byte count is exceeded.
+    for size in [8193_i64, 4096] {
+        bytes[start..start + 8].copy_from_slice(&size.to_le_bytes());
+        let mut input = Buffer::from(bytes.as_slice());
+        let mut guard = Guard::for_export(131072);
+        assert!(guard.next(&mut input).unwrap().is_some());
+        assert!(guard.next(&mut input).is_err());
+    }
+}
+
+#[test]
+fn export_preflight_handles_single_byte_mutations_of_compressed_ipc() {
+    // Exercise every byte of real frames, including FlatBuffers, length
+    // prefixes and codec data. A mutation can still be a valid message.
+    const CAP: usize = 131_072;
+    for codec in [CompressionType::ZSTD, CompressionType::LZ4_FRAME] {
+        let (_, mut wire) = encoded_rows(Some(codec), 64);
+        for offset in 0..wire.len() {
+            wire[offset] ^= 0x80;
+            let mut input = Buffer::from(wire.as_slice());
+            wire[offset] ^= 0x80;
+            let mut guard = Guard::for_export(CAP);
+            loop {
+                match guard.next(&mut input) {
+                    Ok(Some(frame)) => assert!(frame.len() <= CAP + 65_536 + 8),
+                    Ok(None) => {
+                        assert!(input.is_empty());
+                        break;
+                    }
+                    Err(_) => {
+                        assert!(guard.finish().is_err());
+                        assert!(guard.next(&mut input).is_err());
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }

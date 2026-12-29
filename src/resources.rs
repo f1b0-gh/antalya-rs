@@ -53,6 +53,9 @@ impl Admission {
 /// All clients cloned from one instance share these admission and byte budgets.
 pub(crate) struct Resources {
     data: Admission,
+    // Each entry owns one active data permit. No SQL, credentials, response
+    // buffers or client handles survive here. Clones share the same pool.
+    pub(crate) quarantined: std::sync::Mutex<Vec<(crate::RecoveryReceipt, OwnedSemaphorePermit)>>,
     control: Admission,
     export: Admission,
     bytes: Arc<bytes::BytePool>,
@@ -70,6 +73,7 @@ impl Resources {
     ) -> Result<Self, Error> {
         limits.validate()?;
         Ok(Self {
+            quarantined: std::sync::Mutex::default(),
             data: Admission::new(limits.max_active_queries, limits.max_queued_queries),
             control: Admission::new(limits.max_control_queries, limits.max_queued_queries),
             export: Admission::new(limits.max_export_tasks, limits.max_queued_queries),

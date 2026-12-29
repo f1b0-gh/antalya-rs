@@ -11,6 +11,7 @@ declares the same supported compiler floor; older compilers are not qualified:
 ```sh
 cargo test --locked
 cargo test --locked --all-features
+cargo test --locked --no-default-features --features arrow
 cargo test --locked --no-default-features
 cargo test --locked --no-default-features --features tls
 cargo clippy --locked --all-targets --all-features -- -D warnings
@@ -24,8 +25,14 @@ atomic exports, and prepared/admitted transports. Loopback HTTP fault tests
 need permission to bind local sockets. Live server tests are marked `ignored`
 and run separately; a successful default test run does not execute them.
 
-The [GitHub Actions workflow](../.github/workflows/ci.yml) defines the four feature
-combinations above, formatting, strict Clippy, rustdoc, package-content checks,
+The Arrow suite mutates each byte of small Zstd and LZ4 streams in turn and
+checks the export validator's size bounds and behavior after a rejection.
+Separate cases cover falsified expansion lengths and oversized file footers.
+These cases are deterministic. They do not measure fuzzing coverage.
+
+The default configuration enables both `arrow` and `tls`. The
+[GitHub Actions workflow](../.github/workflows/ci.yml) covers all four feature
+combinations, formatting, strict Clippy, rustdoc, package-content checks,
 and a package build that compiles the archived source,
 and separate query-log and framed server jobs. The query-log job also runs the
 admitted transport, IPC, Arrow decoder and prepared-command live tests. Both
@@ -34,9 +41,32 @@ CI runs on pushes to `main`, pull requests, and manual dispatch.
 See the [Actions runs](https://github.com/f1b0-gh/antalya-rs/actions/workflows/ci.yml)
 for executed results.
 
+The dependency audit uses [cargo-audit 0.23.0](https://github.com/rustsec/rustsec/releases/tag/cargo-audit%2Fv0.23.0)
+to scan `Cargo.lock` against RustSec. CI checks the release archive checksum
+before running it. Run `cargo audit` locally with the tool installed. The job
+fails on reported vulnerabilities and displays maintenance warnings. An audit
+covers the resolved packages in this lockfile. Applications should also check
+their own lockfiles.
+
+### Tracking the chrono warning
+
+[RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+flags all `chrono` versions as unmaintained. Run `cargo tree --locked -i chrono`
+to see the dependency through `arrow-array`. The audit displays the warning
+without an exception. Follow [Arrow issue 9183](https://github.com/apache/arrow-rs/issues/9183)
+for the upstream migration.
+
+The [weekly check](../.github/workflows/arrow-chrono.yml) scans the crates.io
+index for stable releases that remove the mandatory dependency, including
+new major versions. A candidate triggers a workflow warning. Check optional
+and default features, resolve the whole Arrow family together, verify
+`Cargo.lock` and rerun the audit and both server fixtures before upgrading.
+Retire the check once the resolved graph no longer contains `chrono`.
+
 Package verification requires a clean working tree and registry access. It verifies
 the archive's build, while the feature matrix and server jobs exercise behavior.
-Before publishing a new version, also run
+Version 0.2.0 is distributed through its GitHub tag. The package check
+builds the archive locally without uploading it. For a future crates.io release, also run
 `cargo publish --registry crates-io --dry-run --locked --all-features`. CI uses `cargo package` so it
 can verify an already-published version without registry duplicate-version warnings.
 The docs.rs build enables all features, including TLS.
@@ -80,9 +110,12 @@ environment. On exit it removes its container and signing configuration and
 removes its internal network, and retains server logs in its owned `/tmp/antalya-rs/qualification-*` directory.
 See [fixture.py](../scripts/fixture.py) for the configuration and cleanup logic.
 
-The live suite covers Arrow file/stream schemas and values, typed parameters,
-authorized principal and result limits, cancellation, export failure handling,
-and capability checks. The original DDL syntax tests use `EXPLAIN AST`. The
+The live suite covers Arrow file and stream schemas and values, Zstd exports
+with dictionary data, typed parameters, authorized principal and result limits,
+cancellation, export failure handling and capability checks. It verifies
+that a server execution limit produces a failed outcome before the client
+deadline and that duplicate database creation causes a confirmed DDL failure.
+The original DDL syntax tests use `EXPLAIN AST`. The
 separate deployment suite performs actual Catalog creation against a REST stub
 on the container's loopback and checks both success and a malformed-config
 exception. It verifies that the synthetic bearer reaches the stub and is absent

@@ -36,7 +36,7 @@ jobs:
           - name: HTTP with TLS
             flags: --no-default-features --features tls
           - name: Arrow
-            flags: ''
+            flags: --no-default-features --features arrow
           - name: Arrow with TLS
             flags: --all-features
     steps:
@@ -47,6 +47,23 @@ jobs:
         with:
           toolchain: 1.99.1
       - run: cargo test --locked ${{ matrix.flags }}
+
+  audit:
+    name: Audit locked dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Cargo.lock against RustSec advisories
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+            -o audit.tgz https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  audit.tgz' | sha256sum --check
+          tar -xzf audit.tgz --strip-components=1 cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit
+          ./cargo-audit audit --file "$GITHUB_WORKSPACE/Cargo.lock"
 
   quality:
     name: Format, Clippy, docs and package

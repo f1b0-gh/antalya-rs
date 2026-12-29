@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 mod measured;
 use measured::MeasuredCursor;
+pub(crate) use measured::decode_export;
 mod command;
-pub use command::{CommandExecution, PreparedCommand, ReadyCommand};
+pub use command::{CommandError, CommandExecution, PreparedCommand, ReadyCommand};
 mod transport;
 pub use transport::{
     AdmittedArrow, AdmittedIpc, AdmittedResponse, DecodeError, IpcError, IpcFrame, IpcFrameKind,
@@ -130,18 +131,9 @@ pub struct PreparedExecution {
 }
 impl PreparedExecution {
     pub fn recovery_receipt(&self) -> Result<RecoveryReceipt, Error> {
-        let execution = &self.execution;
-        RecoveryReceipt::restore(
-            execution.client.config.endpoint.clone(),
-            execution.query.id.clone(),
-            execution.nonce.clone(),
-            execution.principal.clone().ok_or(Error::InvalidRequest)?,
-        )
-        .map(|mut receipt| {
-            receipt.log_since = execution.log_since;
-            receipt
-        })
+        self.execution.receipt()
     }
+
     pub fn start(mut self) -> Result<Execution, Error> {
         if Instant::now() >= self.execution.deadline {
             return Err(Error::at(Phase::Data, Cause::Timeout));
@@ -247,16 +239,54 @@ pub struct Execution {
     permit: Option<OwnedSemaphorePermit>,
     pending_lease: Option<crate::resources::ByteLease>,
     stream_error: Option<Error>,
+    exception_code: Option<u32>,
     metrics: ExecutionMetrics,
     principal: Option<String>,
     log_since: Option<u64>,
 }
 impl Execution {
+    fn receipt(&self) -> Result<RecoveryReceipt, Error> {
+        RecoveryReceipt::restore(
+            self.client.config.endpoint.clone(),
+            self.query.id.clone(),
+            self.nonce.clone(),
+            self.principal.clone().ok_or(Error::InvalidRequest)?,
+        )
+        .map(|mut receipt| {
+            receipt.log_since = self.log_since;
+            receipt
+        })
+    }
+
+    fn quarantine(&self, permit: OwnedSemaphorePermit) {
+        // Both admission paths validate the receipt bounds before dispatch.
+        // Fail closed if a future path cannot supply a valid identity.
+        let Ok(receipt) = self.receipt() else {
+            permit.forget();
+            return;
+        };
+        self.client
+            .resources
+            .quarantined
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((receipt, permit));
+    }
     pub fn query_id(&self) -> &str {
         &self.query.id
     }
     pub fn outcome(&self) -> Outcome {
         self.outcome
+    }
+    /// Numeric exception code from the response, if available. A framed
+    /// terminal exception still reports [`crate::ErrorKind::QueryFailed`].
+    /// Raw messages, SQL and credentials are never retained.
+    pub fn server_exception_code(&self) -> Option<u32> {
+        self.exception_code
+            .or_else(|| match self.metrics.last_error?.cause()? {
+                Cause::ServerResponse(code) => code,
+                _ => None,
+            })
     }
     pub fn rows_delivered(&self) -> u64 {
         self.rows
@@ -404,6 +434,10 @@ impl Execution {
                 Ok(None)
             }
             Ok(Err(error)) => {
+                self.exception_code = self
+                    .cursor
+                    .as_ref()
+                    .and_then(MeasuredCursor::exception_code);
                 self.pending_lease = None;
                 self.cursor = None;
                 self.stream_error = Some(error);
@@ -642,10 +676,35 @@ fn progress(row: &Value) -> Option<Progress> {
     })
 }
 
+/// A report can represent a failed, cancelled or unresolved command.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// # use antalya_rs::{AntalyaClient, Error, Query};
+/// # async fn run(client: &AntalyaClient, query: Query) -> Result<(), Error> {
+/// client.execute_command_report(query).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[must_use = "check report.outcome or call report.ensure_success() before relying on command effects"]
 #[derive(Clone, Debug)]
 pub struct CommandReport {
     pub outcome: Outcome,
     pub metrics: ExecutionMetrics,
+}
+impl CommandReport {
+    /// Require confirmed success. A lost response can still be followed by
+    /// proof of success. Keep the report to distinguish cancellation from
+    /// failure and to inspect diagnostics. Never retry an unknown effect blindly.
+    pub fn ensure_success(&self) -> Result<(), Error> {
+        match self.outcome {
+            Outcome::Succeeded => Ok(()),
+            Outcome::Failed | Outcome::Cancelled => Err(Error::QueryFailed),
+            Outcome::Unknown | Outcome::Running => {
+                Err(self.metrics.last_error.unwrap_or(Error::Unconfirmed))
+            }
+        }
+    }
 }
 fn control_json(bytes: &[u8], phase: Phase) -> Result<Value, Error> {
     let value: Value =
@@ -732,12 +791,39 @@ impl AntalyaClient {
                 permit: Some(permit),
                 pending_lease: None,
                 stream_error: None,
+                exception_code: None,
                 metrics,
                 principal,
                 log_since,
             },
         })
     }
+    /// Release one dropped admitted response or dispatched prepared command
+    /// after independently authorized terminal observation. Uses no network I/O.
+    /// Returns false for a live owner, foreign receipt, or already released slot.
+    /// This does not recover discarded output or authorize a retry.
+    #[must_use]
+    pub fn release_quarantined(&self, observed: &TerminalObservation) -> bool {
+        let proof = observed.receipt();
+        let mut slots = self
+            .resources
+            .quarantined
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(index) = slots.iter().position(|(receipt, _)| {
+            receipt.endpoint.0 == proof.endpoint.0
+                && receipt.query_id == proof.query_id
+                && receipt.marker == proof.marker
+                && receipt.principal == proof.principal
+        }) else {
+            return false;
+        };
+        let (_, permit) = slots.swap_remove(index);
+        drop(slots);
+        drop(permit);
+        true
+    }
+
     /// Observe termination from a durable receipt; never replay the data query.
     /// No returned proof can recover lost data or make partial data publishable.
     pub async fn confirm_termination(
@@ -799,9 +885,28 @@ impl AntalyaClient {
             .fetch_bytes(format.as_str())
             .map_err(|e| Error::from_upstream(Phase::Data, &e))
     }
-    /// Execute a command and retain its outcome, timings and sanitized diagnostics.
-    /// Inspect `report.outcome`; an unconfirmed response returns an Unknown report.
-    pub async fn execute_command(&self, query: Query) -> Result<CommandReport, Error> {
+    /// Execute once and require terminal proof of success.
+    ///
+    /// Dispatch timeouts and missing evidence return [`CommandError::Unknown`].
+    /// The command may have taken effect. Reconcile before considering a retry.
+    /// Use [`Self::execute_command_report`] to inspect every outcome as a report.
+    pub async fn execute_command(&self, query: Query) -> Result<CommandReport, CommandError> {
+        let report = self
+            .execute_command_report(query)
+            .await
+            .map_err(CommandError::BeforeDispatch)?;
+        match report.outcome {
+            Outcome::Succeeded => Ok(report),
+            Outcome::Failed => Err(CommandError::Failed(Box::new(report))),
+            Outcome::Cancelled => Err(CommandError::Cancelled(Box::new(report))),
+            Outcome::Unknown | Outcome::Running => Err(CommandError::Unknown(Box::new(report))),
+        }
+    }
+
+    /// Execute once and return the report for any attempted command, including
+    /// failed, cancelled and unknown outcomes. A dispatch timeout keeps the
+    /// data error and timings. Only errors before dispatch return `Err`.
+    pub async fn execute_command_report(&self, query: Query) -> Result<CommandReport, Error> {
         if self.config.terminal_policy.strategy == TerminalStrategy::InBand {
             return Err(Error::Unsupported);
         }
@@ -825,7 +930,14 @@ impl AntalyaClient {
         )
         .await;
         match result {
-            Err(error) => return Err(error),
+            Err(error) => {
+                metrics.last_error = Some(error);
+                metrics.total = started.elapsed();
+                return Ok(CommandReport {
+                    outcome: Outcome::Unknown,
+                    metrics,
+                });
+            }
             Ok(Err(e)) => metrics.last_error = Some(Error::from_upstream(Phase::Data, &e)),
             Ok(Ok(())) => (),
         }

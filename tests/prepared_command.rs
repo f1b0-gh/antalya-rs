@@ -18,9 +18,15 @@ use std::{
 #[derive(Debug)]
 enum TestError {
     Client(Error),
+    Command(antalya_rs::CommandError),
     Io(io::Error),
     Transport(antalya_rs::TransportError),
     Receiver(antalya_rs::ReceiverError),
+}
+impl From<antalya_rs::CommandError> for TestError {
+    fn from(e: antalya_rs::CommandError) -> Self {
+        Self::Command(e)
+    }
 }
 impl From<antalya_rs::TransportError> for TestError {
     fn from(e: antalya_rs::TransportError) -> Self {
@@ -46,6 +52,7 @@ impl std::fmt::Display for TestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Client(e) => e.fmt(f),
+            Self::Command(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
             Self::Transport(e) => e.fmt(f),
             Self::Receiver(e) => e.fmt(f),
@@ -56,6 +63,7 @@ impl std::error::Error for TestError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
             Self::Client(e) => e,
+            Self::Command(e) => e,
             Self::Io(e) => e,
             Self::Transport(e) => e,
             Self::Receiver(e) => e,
@@ -80,7 +88,8 @@ impl Server {
     fn new() -> Result<Self, TestError> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
-        let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr()?))?;
+        let endpoint =
+            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr()?))?;
         let state = Arc::new(State::default());
         let shared = Arc::clone(&state);
         let thread = std::thread::spawn(move || serve(listener, &shared));
@@ -94,12 +103,12 @@ impl Server {
         AntalyaClient::new(
             Config::new(self.endpoint.clone(), Credentials::bearer("token")?)
                 .timeout(Duration::from_secs(2))
-                .resources(ResourceLimits {
-                    max_active_queries: 1,
-                    max_queued_queries: 0,
-                    max_control_queries: 1,
-                    ..ResourceLimits::default()
-                }),
+                .resources(
+                    ResourceLimits::default()
+                        .max_active_queries(1)
+                        .max_queued_queries(0)
+                        .max_control_queries(1),
+                ),
         )
     }
     fn request(&self, id: &str) -> Result<AuthorizedRequest, Error> {
@@ -331,11 +340,13 @@ async fn guarded_command_refuses_without_dispatch_and_preserves_slot_on_refusal(
         } else {
             Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
         };
-        let client = AntalyaClient::new(config.resources(ResourceLimits {
-            max_active_queries: 1,
-            max_queued_queries: 0,
-            ..ResourceLimits::default()
-        }))?;
+        let client = AntalyaClient::new(
+            config.resources(
+                ResourceLimits::default()
+                    .max_active_queries(1)
+                    .max_queued_queries(0),
+            ),
+        )?;
         let ready = client
             .prepare_authorized_command(server.request("guard-command")?)
             .await?
@@ -373,13 +384,13 @@ async fn guarded_command_admits_at_bound_and_eof_drop_does_not_release_unknown_s
         "fixture",
         0,
     )?;
-    let client = AntalyaClient::new(Config::jwt_receiver(profile, TOKEN)?.resources(
-        ResourceLimits {
-            max_active_queries: 1,
-            max_queued_queries: 0,
-            ..ResourceLimits::default()
-        },
-    ))?;
+    let client = AntalyaClient::new(
+        Config::jwt_receiver(profile, TOKEN)?.resources(
+            ResourceLimits::default()
+                .max_active_queries(1)
+                .max_queued_queries(0),
+        ),
+    )?;
     let ready = client
         .prepare_authorized_command(server.request("guard-accepted")?)
         .await?
@@ -422,8 +433,9 @@ async fn receipt_precedes_dispatch_and_prepared_drop_releases_capacity() -> Resu
     let receipt = prepared.recovery_receipt()?;
     assert_eq!(receipt.principal(), "fixture");
     assert_eq!(receipt.query_id(), "prepare-1");
+    assert!(Endpoint::parse(receipt.endpoint()).is_err());
     RecoveryReceipt::restore(
-        Endpoint::parse(receipt.endpoint())?,
+        Endpoint::parse_insecure_http(receipt.endpoint())?,
         receipt.query_id().into(),
         receipt.marker().into(),
         receipt.principal().into(),
@@ -550,7 +562,7 @@ async fn dropped_data_future_retains_admission_and_never_replays() -> Result<(),
             }
         };
         tokio::select! {
-            result = &mut run => { result?; return Err(io::Error::other("command did not stay pending").into()); }
+            result = &mut run => { let _ = result?; return Err(io::Error::other("command did not stay pending").into()); }
             result = tokio::time::timeout(Duration::from_secs(1), seen) => {
                 result.map_err(io::Error::other)??;
             }
@@ -602,7 +614,7 @@ async fn dropping_unknown_command_quarantines_its_slot() -> Result<(), TestError
         })
     ));
     // Receipt observation still uses the independent control lane. It cannot
-    // return a forgotten slot or authorize a new attempt in the host journal.
+    // release a slot implicitly or authorize a new attempt in the host journal.
     server.state.proof.store(1, Ordering::Release);
     assert_eq!(
         client.confirm_termination(&receipt).await?,
@@ -617,6 +629,13 @@ async fn dropping_unknown_command_quarantines_its_slot() -> Result<(), TestError
             cause: Cause::Capacity
         })
     ));
+    let proof = client.observe_terminal(&receipt).await?;
+    assert!(client.release_quarantined(&proof));
+    assert!(!client.release_quarantined(&proof));
+    let next = client
+        .prepare_authorized_command(server.request("drop-4")?)
+        .await?;
+    drop(next);
     server.finish()?;
     Ok(())
 }
@@ -632,7 +651,7 @@ async fn invalid_command_authorization_is_rejected_before_network() -> Result<()
             "fixture".into(),
         ),
         (
-            Endpoint::parse("http://127.0.0.1:1")?,
+            Endpoint::parse_insecure_http("http://127.0.0.1:1")?,
             Format::Json,
             "fixture".into(),
         ),
@@ -770,7 +789,7 @@ async fn cancelled_terminal_poll_retains_data_slot_and_releases_control_slot()
             }
         };
         tokio::select! {
-            result = &mut run => { result?; return Err(io::Error::other("proof did not stay pending").into()); }
+            result = &mut run => { let _ = result?; return Err(io::Error::other("proof did not stay pending").into()); }
             result = tokio::time::timeout(Duration::from_secs(1), seen) => {
                 result.map_err(io::Error::other)??;
             }
@@ -803,7 +822,9 @@ async fn cancelled_terminal_poll_retains_data_slot_and_releases_control_slot()
 #[tokio::test]
 #[ignore = "requires the pinned bearer fixture via scripts/fixture.py"]
 async fn real_command_receipt_confirms_a_hot_copy_after_client_restart() -> Result<(), TestError> {
-    let endpoint = Endpoint::parse(&std::env::var("ANTALYA_TEST_URL").map_err(io::Error::other)?)?;
+    let endpoint = Endpoint::parse_insecure_http(
+        &std::env::var("ANTALYA_TEST_URL").map_err(io::Error::other)?,
+    )?;
     let credentials =
         Credentials::bearer(&std::env::var("ANTALYA_TEST_TOKEN").map_err(io::Error::other)?)?;
     let config = Config::new(endpoint.clone(), credentials).timeout(Duration::from_secs(30));
@@ -826,7 +847,7 @@ async fn real_command_receipt_confirms_a_hot_copy_after_client_restart() -> Resu
         let prepared = client.prepare_authorized_command(approve(&format!(
             "CREATE TABLE {database}.frozen ENGINE = MergeTree ORDER BY number AS SELECT number FROM numbers(10)"), Format::Json)?).await?;
         let receipt = prepared.recovery_receipt()?;
-        let restored = RecoveryReceipt::restore(Endpoint::parse(receipt.endpoint())?,
+        let restored = RecoveryReceipt::restore(Endpoint::parse_insecure_http(receipt.endpoint())?,
             receipt.query_id().into(), receipt.marker().into(), receipt.principal().into())?;
         let mut command = prepared.start()?;
         assert_eq!(command.run().await?.outcome, Outcome::Succeeded);

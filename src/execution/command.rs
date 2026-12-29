@@ -6,6 +6,50 @@ use super::{
 use crate::{AntalyaClient, AuthorizedRequest, Cause, Error, Format, Phase};
 use tokio::time::Instant;
 
+/// A refusal before dispatch or the report of an unsuccessful command attempt.
+/// An unknown effect requires reconciliation before any retry.
+#[derive(Clone, Debug)]
+pub enum CommandError {
+    /// Local configuration or admission prevented dispatch.
+    BeforeDispatch(Error),
+    /// Terminal evidence proves failure.
+    Failed(Box<CommandReport>),
+    /// Terminal evidence proves cancellation.
+    Cancelled(Box<CommandReport>),
+    /// The client could not confirm what happened at the server.
+    Unknown(Box<CommandReport>),
+}
+impl CommandError {
+    /// Retain the timing and sanitized diagnostics of any attempted command.
+    pub fn report(&self) -> Option<&CommandReport> {
+        match self {
+            Self::BeforeDispatch(_) => None,
+            Self::Failed(report) | Self::Cancelled(report) | Self::Unknown(report) => Some(report),
+        }
+    }
+}
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BeforeDispatch(_) => "command refused before dispatch",
+            Self::Failed(_) => "command failed",
+            Self::Cancelled(_) => "command was cancelled",
+            Self::Unknown(_) => "command outcome is unknown",
+        })
+    }
+}
+impl std::error::Error for CommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let cause = match self {
+            Self::BeforeDispatch(error) => error,
+            Self::Failed(report) | Self::Cancelled(report) | Self::Unknown(report) => {
+                report.metrics.last_error.as_ref()?
+            }
+        };
+        Some(cause)
+    }
+}
+
 /// An admitted, identity-checked command that has not been dispatched.
 /// Persist its receipt and revalidate host authorization before starting it.
 /// Dropping a preparation releases admission without executing the command.
@@ -67,8 +111,8 @@ impl ReadyCommand {
 
 /// Owns one command attempt and its admission until remote termination is proven.
 /// Cancelling a borrowed `run` future leaves this owner available for reconciliation.
-/// Dropping an unresolved dispatched attempt permanently quarantines its slot in
-/// this client's shared admission pool. Retain the owner and reconcile instead.
+/// Dropping an unresolved dispatched attempt quarantines its slot until
+/// [`AntalyaClient::release_quarantined`] receives matching terminal evidence.
 /// After process loss the host must reconcile durable receipts before recreating
 /// admission or issuing new attempts; a new client alone does not make retries safe.
 #[must_use]
@@ -192,9 +236,7 @@ impl Drop for CommandExecution {
             )
             && let Some(permit) = self.prepared.execution.permit.take()
         {
-            // Forget only the semaphore credit, not the owned query or buffers.
-            // The number of quarantined slots cannot exceed configured admission.
-            permit.forget();
+            self.prepared.execution.quarantine(permit);
         }
     }
 }

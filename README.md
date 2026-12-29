@@ -2,29 +2,43 @@
 
 [![CI](https://github.com/f1b0-gh/antalya-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/f1b0-gh/antalya-rs/actions/workflows/ci.yml)
 
-Community client for Antalya database.
+A database can send the first rows of a report and fail before the query
+finishes. Publishing those rows as a complete report could hide missing data.
+This Rust client for Altinity Antalya lets an application read results in
+batches and check that the server actually finished the query.
 
-Bearer-authenticated HTTP and Apache Arrow integration for Altinity Antalya.
-The crate combines the official ClickHouse client and Arrow readers with explicit query completion, resource limits, and validated
-IPC exports. Authorization and token acquisition belong to your application.
-This is an unofficial client, maintained independently of Altinity.
+By default, the client reads Apache Arrow batches over HTTPS and checks the
+server’s query log for the final outcome. The [late failure test](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/tests/client_cancellation.rs)
+shows a valid stream followed by a failed query. Check the [server requirements](#completion-and-server-requirements)
+before choosing a completion strategy.
 
-The published Rust client is [0.1.1 on crates.io](https://crates.io/crates/antalya-rs/0.1.1). Its [source tag](https://github.com/f1b0-gh/antalya-rs/tree/v0.1.1) and [archive checksum](https://crates.io/api/v1/crates/antalya-rs/0.1.1) identify the code used by the examples. The compressed archive has SHA-256 `7e62072e6ded6a106097979df75e37d70f02ab61d2b4a45db5afdf0421e24ebd`.
+This unofficial community client combines the official ClickHouse client
+and Arrow readers with resource limits and validated IPC exports. Your
+application handles authorization and acquires the bearer token. The project
+is maintained independently of Altinity.
+
+This guide covers the [0.2.0 GitHub release](https://github.com/f1b0-gh/antalya-rs/releases/tag/v0.2.0).
+Use the [v0.2.0 Git tag](https://github.com/f1b0-gh/antalya-rs/tree/v0.2.0)
+for this version. The previous [0.1.1 release on crates.io](https://crates.io/crates/antalya-rs/0.1.1)
+uses the older API.
 
 ## Getting started
 
-Add the crate to your application:
+With Rust 1.99.1, add these dependencies to your application. For the example,
+replace the endpoint with your HTTPS server and set `ANTALYA_TOKEN` to a bearer
+token with the query-log access described below.
 
 ```toml
 [dependencies]
-antalya-rs = { version = "=0.1.1", features = ["tls"] }
+antalya-rs = { git = "https://github.com/f1b0-gh/antalya-rs.git", tag = "v0.2.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-The default `arrow` feature enables streaming queries, execution tracking, and
-IPC exports. Enable `tls` for HTTPS with system trust. Use
-`default-features = false` for the lightweight HTTP request builder; your own
-HTTP client then owns transport policy and completion checks.
+The default features enable Arrow queries, execution tracking, IPC exports
+and HTTPS with system trust. For the lightweight request builder, use
+`default-features = false` and supply your own transport and completion checks.
+See the [0.2 migration guide](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/compatibility.md)
+for command errors, explicit HTTP endpoints and configuration builders.
 
 ```rust,no_run
 use antalya_rs::{AntalyaClient, Config, Credentials, Endpoint, Outcome, Query};
@@ -46,13 +60,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The batch counts should total **10 rows**. Each printout is provisional.
+Only publish the report once the loop has finished successfully and the
+outcome is `Succeeded`. A late failure propagates through `next_batch().await?`.
+
 Run async operations in a Tokio runtime with I/O and timers enabled. Reuse the
-client: clones share connection pools, admission limits, and retained-byte
-budgets. Configured transports disable redirects, proxy discovery, and automatic
-request retries. `client.with_bearer(new_token)?` selects a new bearer for future
-operations while preserving those shared pools and limits; existing executions
-keep their original credentials. Receiver-aware JWT clients use
-`with_jwt_receiver` to preserve their reviewed credential constraints.
+client across queries. Clones share connection pools, admission limits and
+retained-byte budgets. Configured transports disable redirects, proxy discovery
+and automatic request retries. `client.with_bearer(new_token)?` selects a new
+bearer for future operations while preserving those shared pools and limits.
+Existing executions keep their original credentials. Receiver-aware JWT clients
+use `with_jwt_receiver` to preserve their reviewed credential constraints.
 
 ## Completion and server requirements
 
@@ -80,7 +98,7 @@ and cancellation still use query-log observation.
 
 The default fixture targets `26.6.8.20004.altinityantalya`. The optional `InBand`
 strategy uses framed HTTP completion on a separate compatible server fixture;
-see the [client guide](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#measured-arrow-transport-and-framed-completion).
+see the [client guide](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md#measured-arrow-transport-and-framed-completion).
 Project Dynamic/JSON values explicitly in SQL when an Arrow representation is
 needed.
 
@@ -91,16 +109,17 @@ needed.
 | Rust | **1.99.1** | Our tested compiler and declared minimum; one baseline for builds, tests, Clippy, and documentation. |
 | Arrow / ClickHouse crates | **59.3.3 / 0.15.3** | Qualified together for HTTP transport and Arrow IPC decoding. Exact pins preserve the tested combination and keep Rust Arrow types aligned. |
 
-Version **0.1 makes no compatibility claim beyond this tested setup**, including
-the server fixtures and feature matrix in [testing](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/testing.md).
+Version **0.2 makes no compatibility claim beyond this tested setup**, including
+the server fixtures and feature matrix in [testing](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/testing.md).
 Consumers exchanging `RecordBatch` values must resolve the same Arrow release.
 Dependency upgrades are qualified together through the
-[update policy](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/testing.md#arrow-compatibility).
+[update policy](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/testing.md#arrow-compatibility).
 
 ## API guide
 
-See the [API reference](https://docs.rs/antalya-rs/0.1.1/antalya_rs/) for public types and methods.
-To build it locally, use the command below.
+See the [client guide](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md).
+To browse the API reference locally, run `cargo doc --locked --all-features --no-deps --open`
+from a checkout of the tag.
 
 Start with `AntalyaClient::fetch_arrow` and `Execution::next_batch`, or `export`
 for validated Arrow files. Prepared/admitted execution and recovery receipts are
@@ -108,18 +127,18 @@ for applications that need durable intent, separate authorization of dispatch,
 or reconciliation after a lost response.
 
 
-- [Configuration and queries](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#configuration-and-credentials):
+- [Configuration and queries](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md#configuration-and-credentials):
   bearer credentials, database selection, typed parameters, and transport policy.
-- [Results and completion](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#results-and-completion):
+- [Results and completion](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md#results-and-completion):
   provisional batches, terminal strategies, progress, and cancellation.
-- [Recovery and prepared execution](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#recovery-and-prepared-execution):
+- [Recovery and prepared execution](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md#recovery-and-prepared-execution):
   receipts, explicit admission, and observation without replay.
-- [Validated IPC exports](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#validated-ipc-exports):
+- [Validated IPC exports](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md#validated-ipc-exports):
   Arrow file/stream validation and atomic publication.
-- [Resource limits and diagnostics](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#resource-limits-and-diagnostics):
+- [Resource limits and diagnostics](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md#resource-limits-and-diagnostics):
   bounded admission, retained-byte accounting, metrics, and typed errors.
-- [Host authorization](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#host-authorization) and
-  [SQL helpers](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/client.md#sql-helpers): frozen requests and typed DDL builders.
+- [Host authorization](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md#host-authorization) and
+  [SQL helpers](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md#sql-helpers): frozen requests and typed DDL builders.
 
 **Defaults admit 16 queries but fund only four simultaneous high-level batch
 reads:** each pending read reserves 16 MiB from the shared 64 MiB budget. Retained
@@ -138,15 +157,16 @@ and explicit raw-data escape hatches.
 Set `ANTALYA_URL` and `ANTALYA_TOKEN` for your server, then run:
 
 ```sh
-cargo run --locked --features tls --example arrow
-cargo run --locked --features tls --example ipc -- file result.arrow
+cargo run --locked --example arrow
+cargo run --locked --example ipc -- file result.arrow
 ```
 
-The examples default to `http://127.0.0.1:8123` if `ANTALYA_URL` is unset.
-See [testing](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/docs/testing.md) for the feature matrix, Docker fixtures, and
+Both examples require an HTTPS URL. For isolated HTTP fixtures, the API
+requires explicit opt-in with `Endpoint::parse_insecure_http`.
+See [testing](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/testing.md) for the feature matrix, Docker fixtures, and
 profiling commands. Generate the local API reference with
 `cargo doc --locked --all-features --no-deps`.
 
-Licensed under [Apache-2.0](https://github.com/f1b0-gh/antalya-rs/blob/v0.1.1/LICENSE).
+Licensed under [Apache-2.0](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/LICENSE).
 
-[Rust crate reference](docs/rust-crates.md)
+[Rust crate reference](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/rust-crates.md)

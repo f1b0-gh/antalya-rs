@@ -156,14 +156,23 @@ async fn separate_observation_does_not_extend_original_completion_deadline() -> 
 async fn terminal_observation_binds_each_receipt_component() -> Result<()> {
     let server = support::Server::new(support::stream(1), 2, false, 200);
     let other = support::Server::new(support::stream(1), 2, false, 200);
+    // Load each observer's TLS roots before the original execution's deadline starts.
+    let observer = |server: &support::Server| {
+        AntalyaClient::new(Config::new(
+            server.endpoint.clone(),
+            Credentials::bearer("token")?,
+        ))
+    };
+    let local = observer(&server)?;
+    let foreign = observer(&other)?;
     let mut stream = admit(&server, ExecutionLimits::default()).await?;
     let original = stream.recovery_receipt()?;
     while stream.next_batch().await?.is_some() {}
     for component in 0..4 {
-        let endpoint = if component == 0 {
-            &other.endpoint
+        let (endpoint, control) = if component == 0 {
+            (&other.endpoint, &foreign)
         } else {
-            &server.endpoint
+            (&server.endpoint, &local)
         };
         let receipt = antalya_rs::RecoveryReceipt::restore(
             endpoint.clone(),
@@ -184,8 +193,6 @@ async fn terminal_observation_binds_each_receipt_component() -> Result<()> {
             }
             .to_owned(),
         )?;
-        let control =
-            AntalyaClient::new(Config::new(endpoint.clone(), Credentials::bearer("token")?))?;
         // Fixed query-log fixture permits independently varying each identity.
         let observed = control.observe_terminal(&receipt).await?;
         assert!(matches!(
@@ -286,14 +293,7 @@ async fn missing_whole_batch_and_decoded_limit_cannot_be_success() -> Result<()>
     ));
     assert_eq!(stream.outcome(), Outcome::Unknown);
     let server = support::Server::new(support::stream(1), 2, false, 200);
-    let mut stream = admit(
-        &server,
-        ExecutionLimits {
-            max_batch_bytes: 128,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let mut stream = admit(&server, ExecutionLimits::default().max_batch_bytes(128)).await?;
     assert!(matches!(stream.next_batch().await, Err(DecodeError::Limit)));
     assert!(matches!(
         stream.next_batch().await,
@@ -531,7 +531,7 @@ async fn dictionary_replacements_and_deltas_preserve_original_values() -> Result
 #[tokio::test]
 #[ignore = "requires the digest-pinned bearer fixture"]
 async fn live_expired_data_credential_uses_separately_authorized_completion() -> Result<()> {
-    let endpoint = antalya_rs::Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL")?)?;
     // Fixed synthetic fixture signer, without adding a crypto implementation or
     // accepting algorithm choices in the client. Captured output is never logged.
     let signed = std::process::Command::new("python3")
@@ -704,7 +704,7 @@ async fn live_expired_data_credential_uses_separately_authorized_completion() ->
 #[tokio::test]
 #[ignore = "requires the digest-pinned bearer fixture"]
 async fn live_decoding_verifies_empty_large_nested_and_dictionary_queries() -> Result<()> {
-    let endpoint = antalya_rs::Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL")?)?;
     let client = AntalyaClient::new(
         Config::new(
             endpoint.clone(),
@@ -863,14 +863,11 @@ async fn decoded_batch_clones_hold_capacity_and_cancelled_decode_wait_resumes() 
     let client = AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
             .timeout(Duration::from_secs(2))
-            .resources(antalya_rs::ResourceLimits {
-                max_retained_bytes: 2 * 1024 * 1024 + 2 * 64 * 1024 + 8,
-                ..Default::default()
-            })
-            .execution_limits(ExecutionLimits {
-                max_batch_bytes: 1024 * 1024,
-                ..Default::default()
-            }),
+            .resources(
+                antalya_rs::ResourceLimits::default()
+                    .max_retained_bytes(2 * 1024 * 1024 + 2 * 64 * 1024 + 8),
+            )
+            .execution_limits(ExecutionLimits::default().max_batch_bytes(1024 * 1024)),
     )?;
     let request = AuthorizedRequest::new(
         Query::new("SELECT v", uuid::Uuid::new_v4().to_string())?,
@@ -946,14 +943,7 @@ async fn logical_null_length_is_bounded_before_possible_bitmap_allocation() -> R
     writer.finish()?;
     drop(writer);
     let server = support::Server::new(wire, 8193, false, 200);
-    let mut stream = admit(
-        &server,
-        ExecutionLimits {
-            max_batch_bytes: 1024,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let mut stream = admit(&server, ExecutionLimits::default().max_batch_bytes(1024)).await?;
     assert!(matches!(stream.next_batch().await, Err(DecodeError::Limit)));
     Ok(())
 }
@@ -1000,14 +990,11 @@ async fn dictionary_working_set_that_cannot_fit_refuses_capacity_without_waiting
     let client = AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
             .timeout(Duration::from_secs(5))
-            .resources(antalya_rs::ResourceLimits {
-                max_retained_bytes: 2 * 1024 * 1024 + 2 * 64 * 1024 + 8,
-                ..Default::default()
-            })
-            .execution_limits(ExecutionLimits {
-                max_batch_bytes: 1024 * 1024,
-                ..Default::default()
-            }),
+            .resources(
+                antalya_rs::ResourceLimits::default()
+                    .max_retained_bytes(2 * 1024 * 1024 + 2 * 64 * 1024 + 8),
+            )
+            .execution_limits(ExecutionLimits::default().max_batch_bytes(1024 * 1024)),
     )?;
     let request = AuthorizedRequest::new(
         Query::new("SELECT v", uuid::Uuid::new_v4().to_string())?,
@@ -1091,17 +1078,14 @@ async fn delta_releases_internal_ownership_of_backing_retained_only_by_old_outpu
     let client = AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
             .timeout(Duration::from_secs(5))
-            .resources(antalya_rs::ResourceLimits {
+            .resources(
                 // Allow the second delta's workspace with the first output retained:
                 // four 128 KiB allocations, a full 64 KiB wire chunk, and metadata.
                 // The third delta still needs the caller to release the first output.
-                max_retained_bytes: 2 * 1024 * 1024 + 640 * 1024,
-                ..Default::default()
-            })
-            .execution_limits(ExecutionLimits {
-                max_batch_bytes: 1024 * 1024,
-                ..Default::default()
-            }),
+                antalya_rs::ResourceLimits::default()
+                    .max_retained_bytes(2 * 1024 * 1024 + 640 * 1024),
+            )
+            .execution_limits(ExecutionLimits::default().max_batch_bytes(1024 * 1024)),
     )?;
     let request = AuthorizedRequest::new(
         Query::new("SELECT v", uuid::Uuid::new_v4().to_string())?,

@@ -96,14 +96,8 @@ async fn metadata_and_batch_limits_refuse_before_returning_data() -> Result<()> 
     let mut stream = admit(&server, ExecutionLimits::default()).await?;
     assert!(matches!(stream.next_frame().await, Err(IpcError::Limit)));
     for limits in [
-        ExecutionLimits {
-            max_rows: 1,
-            ..ExecutionLimits::default()
-        },
-        ExecutionLimits {
-            max_batch_bytes: 1,
-            ..ExecutionLimits::default()
-        },
+        ExecutionLimits::default().max_rows(1),
+        ExecutionLimits::default().max_batch_bytes(1),
     ] {
         let server = support::Server::new(support::stream(1), 2, false, 200);
         let mut stream = admit(&server, limits).await?;
@@ -260,14 +254,8 @@ async fn insufficient_frame_capacity_refuses_before_data_admission() -> Result<(
     let server = support::Server::new(support::stream(0), 0, false, 200);
     let client = AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
-            .resources(antalya_rs::ResourceLimits {
-                max_retained_bytes: 64 * 1024,
-                ..Default::default()
-            })
-            .execution_limits(ExecutionLimits {
-                max_batch_bytes: 1024,
-                ..Default::default()
-            }),
+            .resources(antalya_rs::ResourceLimits::default().max_retained_bytes(64 * 1024))
+            .execution_limits(ExecutionLimits::default().max_batch_bytes(1024)),
     )?;
     let query = || -> Result<AuthorizedRequest> {
         Ok(AuthorizedRequest::new(
@@ -314,13 +302,18 @@ async fn cancelled_partial_frame_resumes_without_losing_bytes() -> Result<()> {
         .admit_limits(ExecutionLimits::default())
         .await?
         .into_ipc()?;
-    // Data polling has consumed part of a frame when this borrowed wait is dropped.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), stream.next_frame())
-            .await
-            .is_err()
-    );
-    assert!(stream.wire_bytes() > 0);
+    // Cancel borrowed polls until one has actually received part of the frame.
+    // A timer alone can expire before the first byte on a busy runner.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while stream.wire_bytes() == 0 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), stream.next_frame())
+                    .await
+                    .is_err()
+            );
+        }
+    })
+    .await?;
     release.send(())?;
     let mut joined = Vec::new();
     while let Some(frame) = stream.next_frame().await? {
@@ -349,14 +342,11 @@ async fn retained_frame_applies_backpressure_and_cancelled_wait_resumes() -> Res
     let client = AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
             .timeout(Duration::from_secs(2))
-            .resources(antalya_rs::ResourceLimits {
-                max_retained_bytes: 512 * 1024 + 2 * 64 * 1024 + 8,
-                ..Default::default()
-            })
-            .execution_limits(ExecutionLimits {
-                max_batch_bytes: 512 * 1024,
-                ..Default::default()
-            }),
+            .resources(
+                antalya_rs::ResourceLimits::default()
+                    .max_retained_bytes(512 * 1024 + 2 * 64 * 1024 + 8),
+            )
+            .execution_limits(ExecutionLimits::default().max_batch_bytes(512 * 1024)),
     )?;
     let request = AuthorizedRequest::new(
         Query::new("SELECT v", uuid::Uuid::new_v4().to_string())?,
@@ -411,18 +401,18 @@ async fn retained_frame_applies_backpressure_and_cancelled_wait_resumes() -> Res
 #[tokio::test]
 #[ignore = "requires the digest-pinned bearer fixture"]
 async fn live_ipc_frames_preserve_empty_large_and_dictionary_results() -> Result<()> {
-    let endpoint = antalya_rs::Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL")?)?;
     let client = AntalyaClient::new(
         Config::new(
             endpoint.clone(),
             Credentials::bearer(&std::env::var("ANTALYA_TEST_TOKEN")?)?,
         )
         .timeout(Duration::from_secs(30))
-        .execution_limits(ExecutionLimits {
-            max_batch_bytes: 1024 * 1024,
-            max_total_bytes: 2 * 1024 * 1024,
-            ..Default::default()
-        }),
+        .execution_limits(
+            ExecutionLimits::default()
+                .max_batch_bytes(1024 * 1024)
+                .max_total_bytes(2 * 1024 * 1024),
+        ),
     )?;
     for (rows, dictionary) in [(0_u64, false), (100_000, false), (20, true)] {
         let sql = if dictionary {
@@ -511,14 +501,8 @@ async fn concurrent_streams_preserve_frames_or_refuse_internal_capacity() -> Res
         let client = AntalyaClient::new(
             Config::new(server.endpoint.clone(), Credentials::bearer("token")?)
                 .timeout(Duration::from_secs(10))
-                .resources(antalya_rs::ResourceLimits {
-                    max_retained_bytes: capacity,
-                    ..Default::default()
-                })
-                .execution_limits(ExecutionLimits {
-                    max_batch_bytes: 1024 * 1024,
-                    ..Default::default()
-                }),
+                .resources(antalya_rs::ResourceLimits::default().max_retained_bytes(capacity))
+                .execution_limits(ExecutionLimits::default().max_batch_bytes(1024 * 1024)),
         )?;
         let mut streams = Vec::new();
         for _ in 0..4 {

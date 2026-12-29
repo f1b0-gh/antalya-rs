@@ -301,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn selected_credentials_share_all_lanes_and_retained_bytes()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let endpoint = Endpoint::parse("http://127.0.0.1:1")?;
+        let endpoint = Endpoint::parse_insecure_http("http://127.0.0.1:1")?;
         let base = AntalyaClient::new(
             Config::new(endpoint.clone(), Credentials::bearer("original")?)
                 .resources(ResourceLimits {

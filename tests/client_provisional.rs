@@ -112,11 +112,11 @@ async fn provisional_data_retains_admission_until_confirmation() {
             server.endpoint.clone(),
             Credentials::bearer("token").unwrap(),
         )
-        .resources(ResourceLimits {
-            max_active_queries: 1,
-            max_queued_queries: 0,
-            ..ResourceLimits::default()
-        }),
+        .resources(
+            ResourceLimits::default()
+                .max_active_queries(1)
+                .max_queued_queries(0),
+        ),
     )
     .unwrap();
     let mut execution = client.fetch_arrow(query()).await.unwrap();

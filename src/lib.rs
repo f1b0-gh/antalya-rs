@@ -52,9 +52,27 @@ pub const QUALIFICATION_VERSION: &str = "26.6.8.20004.altinityantalya";
 pub struct Endpoint(Url);
 
 impl Endpoint {
+    /// Parse an HTTPS endpoint. TLS is enabled by default for built-in transports.
+    /// The caller still controls which destinations are trusted.
     pub fn parse(value: &str) -> Result<Self, Error> {
+        Self::parse_scheme(value, "https")
+    }
+
+    /// An explicit alias for [`Self::parse`].
+    pub fn parse_https(value: &str) -> Result<Self, Error> {
+        Self::parse(value)
+    }
+
+    /// Explicitly allow a plain HTTP endpoint for an isolated fixture.
+    /// This exposes bearer credentials and data on the wire. Never use as
+    /// an automatic fallback for a failed HTTPS request.
+    pub fn parse_insecure_http(value: &str) -> Result<Self, Error> {
+        Self::parse_scheme(value, "http")
+    }
+
+    fn parse_scheme(value: &str, scheme: &str) -> Result<Self, Error> {
         let url = Url::parse(value).map_err(|_| Error::InvalidEndpoint)?;
-        if !matches!(url.scheme(), "http" | "https")
+        if url.scheme() != scheme
             || url.host_str().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
@@ -201,6 +219,19 @@ impl Query {
         }
         self.settings.insert(name.to_owned(), value.into());
         Ok(self)
+    }
+
+    /// Request a server-side elapsed time limit in whole seconds. A timeout
+    /// must throw instead of returning partial rows. This replaces any previous
+    /// values of these three settings. Apply before authorizing the query.
+    /// The server checks cooperatively, so keep the independent client deadline.
+    pub fn max_execution_time(self, seconds: u32) -> Result<Self, Error> {
+        if seconds == 0 {
+            return Err(Error::InvalidSetting);
+        }
+        self.setting("max_execution_time", seconds.to_string())?
+            .setting("timeout_before_checking_execution_speed", "0")?
+            .setting("timeout_overflow_mode", "throw")
     }
 
     /// A string or typed parameter; the SQL placeholder supplies the server type.

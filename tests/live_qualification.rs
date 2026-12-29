@@ -11,8 +11,10 @@ use std::{io::Cursor, time::Duration};
 fn client() -> AntalyaClient {
     AntalyaClient::new(
         Config::new(
-            Endpoint::parse(&std::env::var("ANTALYA_TEST_URL").expect("run scripts/fixture.py"))
-                .unwrap(),
+            Endpoint::parse_insecure_http(
+                &std::env::var("ANTALYA_TEST_URL").expect("run scripts/fixture.py"),
+            )
+            .unwrap(),
             Credentials::bearer(&std::env::var("ANTALYA_TEST_TOKEN").unwrap()).unwrap(),
         )
         .timeout(Duration::from_secs(30)),
@@ -43,22 +45,20 @@ async fn authorized_accounted_stream_checks_principal_limits_and_metrics() {
     use antalya_rs::{
         AuthorizationContext, AuthorizedRequest, Cause, ExecutionLimits, Phase, ResourceLimits,
     };
-    let endpoint = Endpoint::parse(&std::env::var("ANTALYA_TEST_URL").unwrap()).unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL").unwrap()).unwrap();
     let client = AntalyaClient::new(
         Config::new(
             endpoint.clone(),
             Credentials::bearer(&std::env::var("ANTALYA_TEST_TOKEN").unwrap()).unwrap(),
         )
         .timeout(Duration::from_secs(30))
-        .resources(ResourceLimits {
-            max_active_queries: 1,
-            max_queued_queries: 0,
-            ..ResourceLimits::default()
-        })
-        .execution_limits(ExecutionLimits {
-            max_rows: 3,
-            ..ExecutionLimits::default()
-        }),
+        .resources(
+            ResourceLimits::default()
+                .max_active_queries(1)
+                .max_queued_queries(0),
+        )
+        .execution_limits(ExecutionLimits::default().max_rows(3)),
     )
     .unwrap();
     let approved = |sql: &str, principal: &str| {
@@ -359,10 +359,9 @@ async fn cancellation_is_confirmed_and_failed_export_preserves_destination() {
             query("SELECT number FROM numbers(10000)"),
             Format::ArrowStream,
             &dest,
-            ExportOptions {
-                overwrite: Overwrite::Replace,
-                max_bytes: 128,
-            },
+            ExportOptions::default()
+                .overwrite(Overwrite::Replace)
+                .max_bytes(128),
         )
         .await;
     assert!(result.is_err());
@@ -379,7 +378,7 @@ async fn capabilities_and_generated_ddl_parse_on_pinned_server() {
     let ddl = [
         Catalog::new(
             Identifier::new("catalog_test").unwrap(),
-            Endpoint::parse("http://127.0.0.1:9/").unwrap(),
+            Endpoint::parse_insecure_http("http://127.0.0.1:9/").unwrap(),
             "warehouse",
             Credentials::bearer("catalog-test").unwrap(),
         )
@@ -422,5 +421,81 @@ async fn capabilities_and_generated_ddl_parse_on_pinned_server() {
             query.query_id()
         );
         assert!(text.contains("Query"));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the digest-pinned bearer fixture"]
+async fn duplicate_database_creation_is_a_confirmed_command_failure() {
+    let client = client();
+    let database = format!("duplicate_{}", uuid::Uuid::new_v4().simple());
+    let create = format!("CREATE DATABASE {database}");
+    let first = client.execute_command(query(&create)).await.unwrap();
+    assert_eq!(first.outcome, Outcome::Succeeded);
+    // Both attempts are intentional and use distinct query IDs.
+    let duplicate = client.execute_command(query(&create)).await;
+    let cleanup = client
+        .execute_command(query(&format!("DROP DATABASE {database}")))
+        .await
+        .unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Succeeded);
+    let error = duplicate.unwrap_err();
+    assert!(
+        matches!(error, antalya_rs::CommandError::Failed(_)),
+        "{error:?}"
+    );
+    let report = error.report().unwrap();
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert!(report.metrics.polls > 0);
+    assert_eq!(
+        report.metrics.last_error.unwrap().cause(),
+        Some(antalya_rs::Cause::ServerResponse(Some(82)))
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the digest-pinned bearer fixture"]
+async fn server_execution_limit_is_a_failure_before_the_client_deadline() {
+    let client = client();
+    let limited = query("SELECT number, sleepEachRow(0.01) FROM numbers(300)")
+        .setting("max_block_size", "10")
+        .unwrap()
+        .max_execution_time(1)
+        .unwrap();
+    let mut execution = client.fetch_arrow(limited).await.unwrap();
+    loop {
+        match execution.next_batch().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("a server timeout must not publish a partial result"),
+            Err(error) => {
+                assert_ne!(error.kind(), antalya_rs::ErrorKind::Timeout);
+                assert_eq!(execution.outcome(), Outcome::Failed);
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the digest-pinned bearer fixture"]
+async fn zstd_exports_validate_dictionary_data_in_both_formats() {
+    let client = AntalyaClient::new(
+        Config::new(
+            Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL").unwrap()).unwrap(),
+            Credentials::bearer(&std::env::var("ANTALYA_TEST_TOKEN").unwrap()).unwrap(),
+        )
+        .arrow_compression(antalya_rs::ArrowCompression::Zstd),
+    )
+    .unwrap();
+    for format in [Format::Arrow, Format::ArrowStream] {
+        let directory = work();
+        let path = directory.path().join("result.arrow");
+        let report = client.export(
+            query("SELECT number, toLowCardinality(toString(number % 10)) AS key FROM numbers(4096)").setting("max_block_size", "128").unwrap(),
+            format, &path, ExportOptions::default(),
+        ).await.unwrap();
+        assert_eq!(report.rows, 4096);
+        assert!(report.batches > 1);
+        assert_eq!(std::fs::metadata(path).unwrap().len(), report.bytes);
     }
 }

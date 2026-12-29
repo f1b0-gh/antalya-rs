@@ -35,7 +35,8 @@ impl Server {
         }
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
-        let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr()?))?;
+        let endpoint =
+            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr()?))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
@@ -93,11 +94,11 @@ impl Server {
         })
     }
     pub async fn admit(&self, max_bytes: u64) -> Result<antalya_rs::AdmittedResponse> {
-        self.admit_limits(ExecutionLimits {
-            max_total_bytes: max_bytes,
-            max_batch_bytes: 1,
-            ..ExecutionLimits::default()
-        })
+        self.admit_limits(
+            ExecutionLimits::default()
+                .max_total_bytes(max_bytes)
+                .max_batch_bytes(1),
+        )
         .await
     }
     pub async fn admit_limits(

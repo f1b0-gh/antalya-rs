@@ -120,13 +120,7 @@ async fn admitted_shared_body_keeps_explicit_completion_and_all_values() {
 #[tokio::test]
 async fn true_batch_limit_still_refuses_before_delivery() {
     let server = support::Server::new(stream(1), ROWS as u64, false, 200);
-    let client = client(
-        &server,
-        ExecutionLimits {
-            max_batch_bytes: 1024,
-            ..ExecutionLimits::default()
-        },
-    );
+    let client = client(&server, ExecutionLimits::default().max_batch_bytes(1024));
     let mut execution = client
         .fetch_arrow(Query::new("SELECT id,v,v_lower,v_winpath", "real-limit").unwrap())
         .await
@@ -178,8 +172,11 @@ async fn cumulative_limit_refuses_gated_batches_without_assuming_a_failure_ordin
     assert!(parts.iter().all(|part| 2 * part.len() + 16384 < CAP));
     let length = encoded.len();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint =
-        antalya_rs::Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http(&format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
     let (permit, requested) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
@@ -227,11 +224,11 @@ async fn cumulative_limit_refuses_gated_batches_without_assuming_a_failure_ordin
     let client = AntalyaClient::new(
         Config::new(endpoint, Credentials::bearer("token").unwrap())
             .timeout(Duration::from_secs(10))
-            .execution_limits(ExecutionLimits {
-                max_batch_bytes: CAP,
-                max_total_bytes: CAP as u64,
-                ..ExecutionLimits::default()
-            }),
+            .execution_limits(
+                ExecutionLimits::default()
+                    .max_batch_bytes(CAP)
+                    .max_total_bytes(CAP as u64),
+            ),
     )
     .unwrap();
     let mut execution = client

@@ -29,7 +29,9 @@ fn server(
     cut: bool,
 ) -> (AntalyaClient, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
     let id = id.to_owned();
     let content_type = content_type.to_owned();
     let worker = std::thread::spawn(move || {
@@ -76,10 +78,7 @@ fn server(
     let client = AntalyaClient::new(
         Config::new(endpoint, Credentials::bearer("token").unwrap())
             .timeout(Duration::from_secs(2))
-            .terminal_policy(TerminalPolicy {
-                strategy: TerminalStrategy::InBand,
-                ..Default::default()
-            }),
+            .terminal_policy(TerminalPolicy::default().strategy(TerminalStrategy::InBand)),
     )
     .unwrap();
     (client, worker)
@@ -228,15 +227,12 @@ async fn native_empty_final_memory_counter_distinguishes_zero_rows_from_progress
 #[ignore = "requires scripts/fixture.py --framed"]
 async fn native_framed_empty_rows_late_exception_and_read_denial()
 -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
+    let endpoint = Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL")?)?;
     let token = std::env::var("ANTALYA_TEST_TOKEN")?;
     let client = AntalyaClient::new(
         Config::new(endpoint.clone(), Credentials::bearer(&token)?)
             .timeout(Duration::from_secs(10))
-            .terminal_policy(TerminalPolicy {
-                strategy: TerminalStrategy::InBand,
-                ..Default::default()
-            }),
+            .terminal_policy(TerminalPolicy::default().strategy(TerminalStrategy::InBand)),
     )?;
     for rows in [0, 1, 4096] {
         let mut execution = client
@@ -310,14 +306,11 @@ async fn native_framed_empty_rows_late_exception_and_read_denial()
     }
     assert!(delivered > 0);
     assert_eq!(late.outcome(), Outcome::Failed);
+    assert_eq!(late.server_exception_code(), Some(395));
     assert_eq!(late.metrics().control_requests, 0);
     let denied = AntalyaClient::new(
-        Config::new(endpoint, Credentials::bearer("invalid-token")?).terminal_policy(
-            TerminalPolicy {
-                strategy: TerminalStrategy::InBand,
-                ..Default::default()
-            },
-        ),
+        Config::new(endpoint, Credentials::bearer("invalid-token")?)
+            .terminal_policy(TerminalPolicy::default().strategy(TerminalStrategy::InBand)),
     )?;
     let mut e = denied
         .fetch_arrow(Query::new(
@@ -341,7 +334,8 @@ async fn cancelled_header_and_partial_packet_polls_resume_the_same_request() {
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint =
-            Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (body, pause_at) = if partial_ipc {
@@ -411,10 +405,7 @@ async fn cancelled_header_and_partial_packet_polls_resume_the_same_request() {
             Config::new(endpoint, Credentials::bearer("token").unwrap())
                 .timeout(Duration::from_secs(3))
                 .arrow_compression(compression)
-                .terminal_policy(TerminalPolicy {
-                    strategy: TerminalStrategy::InBand,
-                    ..Default::default()
-                }),
+                .terminal_policy(TerminalPolicy::default().strategy(TerminalStrategy::InBand)),
         )
         .unwrap();
         let mut execution = client
@@ -440,20 +431,21 @@ async fn cancelled_header_and_partial_packet_polls_resume_the_same_request() {
 async fn in_band_commands_refuse_before_dispatch_and_setting_is_reserved() {
     let client = AntalyaClient::new(
         Config::new(
-            Endpoint::parse("http://127.0.0.1:1").unwrap(),
+            Endpoint::parse_insecure_http("http://127.0.0.1:1").unwrap(),
             Credentials::bearer("token").unwrap(),
         )
-        .terminal_policy(TerminalPolicy {
-            strategy: TerminalStrategy::InBand,
-            ..Default::default()
-        }),
+        .terminal_policy(TerminalPolicy::default().strategy(TerminalStrategy::InBand)),
     )
     .unwrap();
+    let query = Query::new("CREATE DATABASE forbidden", "command").unwrap();
+    let error = client.execute_command(query.clone()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        antalya_rs::CommandError::BeforeDispatch(antalya_rs::Error::Unsupported)
+    ));
+    assert!(error.report().is_none());
     assert_eq!(
-        client
-            .execute_command(Query::new("CREATE DATABASE forbidden", "command").unwrap())
-            .await
-            .unwrap_err(),
+        client.execute_command_report(query).await.unwrap_err(),
         antalya_rs::Error::Unsupported
     );
     assert!(
@@ -477,4 +469,48 @@ async fn regression_delayed_in_band_confirmation_respects_original_deadline() {
     assert_eq!(error.kind(), antalya_rs::ErrorKind::Timeout);
     assert_ne!(e.outcome(), Outcome::Succeeded);
     worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn framed_header_accepts_only_one_numeric_exception_code() {
+    for (header, expected) in [
+        ("164", Some(164)),
+        ("164 SECRET", None),
+        ("164\r\nX-ClickHouse-Exception-Code: 395", None),
+    ] {
+        let content_type = format!("{TYPE}\r\nX-ClickHouse-Exception-Code: {header}");
+        let (client, worker) = server(Vec::new(), "header-code", &content_type, false);
+        let mut execution = client
+            .fetch_arrow(Query::new("SELECT v", "header-code").unwrap())
+            .await
+            .unwrap();
+        let error = execution.next_batch().await.unwrap_err();
+        assert_eq!(error.kind(), antalya_rs::ErrorKind::QueryFailed);
+        assert_eq!(execution.outcome(), Outcome::Failed);
+        assert_eq!(execution.server_exception_code(), expected);
+        assert!(!format!("{:?}", execution.metrics()).contains("SECRET"));
+        worker.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn late_exception_retains_only_a_strict_numeric_server_code() {
+    for (exception, expected) in [
+        ("Code: 395. SECRET", Some(395)),
+        ("Code: 4294967296. SECRET", None),
+        ("SECRET Code: 395.", None),
+    ] {
+        let body = format!("{{\"packet\":\"exception\",\"exception\":\"{exception}\"}}\n");
+        let (client, worker) = server(body.into_bytes(), "late-code", TYPE, false);
+        let mut execution = client
+            .fetch_arrow(Query::new("SELECT v", "late-code").unwrap())
+            .await
+            .unwrap();
+        let error = execution.next_batch().await.unwrap_err();
+        assert_eq!(error.kind(), antalya_rs::ErrorKind::QueryFailed);
+        assert_eq!(execution.outcome(), Outcome::Failed);
+        assert_eq!(execution.server_exception_code(), expected);
+        assert!(!format!("{:?}", execution.metrics()).contains("SECRET"));
+        worker.join().unwrap();
+    }
 }
