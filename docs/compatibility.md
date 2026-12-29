@@ -1,7 +1,15 @@
 # Migrating from 0.1 to 0.2
 
-Upgrade the dependency to `antalya-rs = "0.2"`. If you use a path dependency
-with a version requirement, update that requirement too. Refresh your
+Version 0.2.0 is a GitHub-only release. Replace the registry dependency in
+your application's `Cargo.toml` with the tagged Git source.
+
+```toml
+[dependencies]
+antalya-rs = { git = "https://github.com/f1b0-gh/antalya-rs.git", tag = "v0.2.0" }
+```
+
+If you use a path dependency, check out the tag and update any version
+requirement to match 0.2.0. Refresh your
 application lockfile and check your application with its normal features.
 See the [client guide](client.md) for the full execution contracts.
 

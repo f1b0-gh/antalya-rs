@@ -2,6 +2,8 @@
 
 ## 0.2.0 (2026-12-29)
 
+Install this GitHub-only release from [tag v0.2.0](https://github.com/f1b0-gh/antalya-rs/tree/v0.2.0).
+
 ### Breaking changes
 
 See the [migration guide](docs/compatibility.md) for examples.

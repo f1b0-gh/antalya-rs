@@ -17,8 +17,10 @@ and Arrow readers with resource limits and validated IPC exports. Your
 application handles authorization and acquires the bearer token. The project
 is maintained independently of Altinity.
 
-This guide covers [antalya-rs 0.2.0](https://github.com/f1b0-gh/antalya-rs/tree/v0.2.0).
-The release tag identifies the source used by the examples.
+This guide covers the [0.2.0 GitHub release](https://github.com/f1b0-gh/antalya-rs/releases/tag/v0.2.0).
+Use the [v0.2.0 Git tag](https://github.com/f1b0-gh/antalya-rs/tree/v0.2.0)
+for this version. The previous [0.1.1 release on crates.io](https://crates.io/crates/antalya-rs/0.1.1)
+uses the older API.
 
 ## Getting started
 
@@ -28,7 +30,7 @@ token with the query-log access described below.
 
 ```toml
 [dependencies]
-antalya-rs = "=0.2.0"
+antalya-rs = { git = "https://github.com/f1b0-gh/antalya-rs.git", tag = "v0.2.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -115,8 +117,9 @@ Dependency upgrades are qualified together through the
 
 ## API guide
 
-See the [API reference](https://docs.rs/antalya-rs/0.2.0/antalya_rs/) for public types and methods.
-To build it locally, use the command below.
+See the [client guide](https://github.com/f1b0-gh/antalya-rs/blob/v0.2.0/docs/client.md).
+To browse the API reference locally, run `cargo doc --locked --all-features --no-deps --open`
+from a checkout of the tag.
 
 Start with `AntalyaClient::fetch_arrow` and `Execution::next_batch`, or `export`
 for validated Arrow files. Prepared/admitted execution and recovery receipts are

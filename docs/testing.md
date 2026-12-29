@@ -65,7 +65,8 @@ Retire the check once the resolved graph no longer contains `chrono`.
 
 Package verification requires a clean working tree and registry access. It verifies
 the archive's build, while the feature matrix and server jobs exercise behavior.
-Before publishing a new version, also run
+Version 0.2.0 is distributed through its GitHub tag. The package check
+builds the archive locally without uploading it. For a future crates.io release, also run
 `cargo publish --registry crates-io --dry-run --locked --all-features`. CI uses `cargo package` so it
 can verify an already-published version without registry duplicate-version warnings.
 The docs.rs build enables all features, including TLS.
