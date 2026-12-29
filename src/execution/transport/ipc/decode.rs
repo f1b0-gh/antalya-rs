@@ -519,24 +519,33 @@ impl MeasuredMetadataGuard {
             limit,
         }
     }
+    pub(crate) fn file_schema(
+        &mut self,
+        raw: arrow_ipc::Schema<'_>,
+    ) -> Result<Schema, crate::Error> {
+        let schema = schema::read(raw, self.limit.max(64 * 1024)).map_err(Self::error)?;
+        self.schema = Some(schema.clone());
+        Ok(schema)
+    }
     pub(crate) fn validate(
         &mut self,
         message: arrow_ipc::Message<'_>,
         body: usize,
     ) -> Result<(), crate::Error> {
-        self.check(message, body).map_err(|error| {
-            crate::Error::at(
-                crate::Phase::Data,
-                if matches!(
-                    error,
-                    DecodeError::Limit | DecodeError::Ipc(IpcError::Limit)
-                ) {
-                    crate::Cause::LimitExceeded
-                } else {
-                    crate::Cause::Decoder
-                },
-            )
-        })
+        self.check(message, body).map_err(Self::error)
+    }
+    fn error(error: DecodeError) -> crate::Error {
+        crate::Error::at(
+            crate::Phase::Data,
+            if matches!(
+                error,
+                DecodeError::Limit | DecodeError::Ipc(IpcError::Limit)
+            ) {
+                crate::Cause::LimitExceeded
+            } else {
+                crate::Cause::Decoder
+            },
+        )
     }
     fn check(&mut self, message: arrow_ipc::Message<'_>, body: usize) -> Result<(), DecodeError> {
         if !matches!(

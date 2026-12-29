@@ -36,7 +36,7 @@ impl PersistentServer {
     fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let endpoint = Endpoint::parse(&format!("http://{address}")).unwrap();
+        let endpoint = Endpoint::parse_insecure_http(&format!("http://{address}")).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Mutex::new(Vec::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -198,10 +198,11 @@ async fn check_pool(
             Credentials::bearer("token").unwrap(),
         )
         .timeout(Duration::from_secs(5))
-        .pool(PoolOptions {
-            max_idle_per_host,
-            idle_timeout: Duration::from_secs(2),
-        }),
+        .pool(
+            PoolOptions::default()
+                .max_idle_per_host(max_idle_per_host)
+                .idle_timeout(Duration::from_secs(2)),
+        ),
     )
     .unwrap();
     let clone = if rotate {

@@ -21,10 +21,10 @@ fn query() -> Query {
 async fn observe_only_waits_for_exact_proof_without_flush() {
     for missing in [false, true] {
         let server = Server::new(stream(1), 2, missing, 403);
-        let client = AntalyaClient::new(config(&server).terminal_policy(TerminalPolicy {
-            strategy: TerminalStrategy::ObserveOnly,
-            ..TerminalPolicy::default()
-        }))
+        let client = AntalyaClient::new(
+            config(&server)
+                .terminal_policy(TerminalPolicy::default().strategy(TerminalStrategy::ObserveOnly)),
+        )
         .unwrap();
         let mut execution = client.fetch_arrow(query()).await.unwrap();
         drop(execution.next_batch().await.unwrap());
@@ -46,10 +46,10 @@ async fn observe_only_waits_for_exact_proof_without_flush() {
 #[tokio::test]
 async fn observe_only_rejects_terminal_row_count_mismatch() {
     let server = Server::new(stream(1), 4, false, 200);
-    let client = AntalyaClient::new(config(&server).terminal_policy(TerminalPolicy {
-        strategy: TerminalStrategy::ObserveOnly,
-        ..TerminalPolicy::default()
-    }))
+    let client = AntalyaClient::new(
+        config(&server)
+            .terminal_policy(TerminalPolicy::default().strategy(TerminalStrategy::ObserveOnly)),
+    )
     .unwrap();
     let mut execution = client.fetch_arrow(query()).await.unwrap();
     drop(execution.next_batch().await.unwrap());
@@ -65,11 +65,11 @@ async fn observe_only_rejects_terminal_row_count_mismatch() {
 async fn observe_first_skips_flush_only_with_full_terminal_proof() {
     for missing in [false, true] {
         let server = Server::new(stream(1), 2, missing, 200);
-        let client = AntalyaClient::new(config(&server).terminal_policy(TerminalPolicy {
-            strategy: TerminalStrategy::ObserveFirst,
-            ..TerminalPolicy::default()
-        }))
-        .unwrap();
+        let client =
+            AntalyaClient::new(config(&server).terminal_policy(
+                TerminalPolicy::default().strategy(TerminalStrategy::ObserveFirst),
+            ))
+            .unwrap();
         let mut execution = client.fetch_arrow(query()).await.unwrap();
         let batch = execution.next_batch().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), 2);
@@ -111,10 +111,9 @@ async fn flush_denial_is_observable_without_hiding_later_success() {
 #[tokio::test]
 async fn cumulative_batch_limit_refuses_before_second_delivery() {
     let server = Server::new(stream(2), 4, false, 200);
-    let client = AntalyaClient::new(config(&server).execution_limits(ExecutionLimits {
-        max_batches: 1,
-        ..ExecutionLimits::default()
-    }))
+    let client = AntalyaClient::new(
+        config(&server).execution_limits(ExecutionLimits::default().max_batches(1)),
+    )
     .unwrap();
     let mut execution = client.fetch_arrow(query()).await.unwrap();
     drop(execution.next_batch().await.unwrap());
@@ -131,14 +130,8 @@ async fn retained_batch_clone_keeps_bytes_after_execution_drop() {
     // varies with chunk boundaries and buffer alignment. Equal batch and pool
     // limits still make any retained clone block the next full reservation.
     const BUDGET: usize = 64 * 1024;
-    let limits = ExecutionLimits {
-        max_batch_bytes: BUDGET,
-        ..ExecutionLimits::default()
-    };
-    let resources = ResourceLimits {
-        max_retained_bytes: BUDGET,
-        ..ResourceLimits::default()
-    };
+    let limits = ExecutionLimits::default().max_batch_bytes(BUDGET);
+    let resources = ResourceLimits::default().max_retained_bytes(BUDGET);
     let client = AntalyaClient::new(
         config(&server)
             .execution_limits(limits)
@@ -164,11 +157,13 @@ async fn retained_batch_clone_keeps_bytes_after_execution_drop() {
 #[tokio::test]
 async fn saturated_data_lane_refuses_queue_but_leaves_control_available() {
     let server = Server::new(stream(1), 2, false, 200);
-    let client = AntalyaClient::new(config(&server).resources(ResourceLimits {
-        max_active_queries: 1,
-        max_queued_queries: 0,
-        ..ResourceLimits::default()
-    }))
+    let client = AntalyaClient::new(
+        config(&server).resources(
+            ResourceLimits::default()
+                .max_active_queries(1)
+                .max_queued_queries(0),
+        ),
+    )
     .unwrap();
     let mut first = client.fetch_arrow(query()).await.unwrap();
     let error = client.clone().fetch_arrow(query()).await.err().unwrap();

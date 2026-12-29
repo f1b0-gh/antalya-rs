@@ -6,9 +6,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("password/user authentication was removed; configure ANTALYA_TOKEN".into());
     }
     let client = AntalyaClient::new(Config::new(
-        Endpoint::parse(
-            &std::env::var("ANTALYA_URL").unwrap_or_else(|_| "http://127.0.0.1:8123".into()),
-        )?,
+        Endpoint::parse(&std::env::var("ANTALYA_URL")?)?,
         Credentials::bearer(&std::env::var("ANTALYA_TOKEN")?)?,
     ))?;
     let query = Query::new(

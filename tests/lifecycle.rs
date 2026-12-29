@@ -9,7 +9,9 @@ use std::{
 };
 fn server(body: Vec<u8>) -> (AntalyaClient, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
     let task = std::thread::spawn(move || {
         for (i, connection) in listener.incoming().take(3).enumerate() {
             let mut socket = connection.unwrap();
@@ -76,10 +78,9 @@ async fn unknown_export_never_overwrites_existing_destination() {
             Query::new("SELECT 1", "export-1").unwrap(),
             Format::ArrowStream,
             &destination,
-            ExportOptions {
-                overwrite: Overwrite::Replace,
-                max_bytes: 1_000_000,
-            },
+            ExportOptions::default()
+                .overwrite(Overwrite::Replace)
+                .max_bytes(1_000_000),
         )
         .await;
     assert!(result.is_err());

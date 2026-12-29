@@ -5,7 +5,7 @@ fn request(query: Query, credentials: Credentials, format: Format) -> reqwest::R
     query
         .build_request(
             &reqwest::Client::new(),
-            &Endpoint::parse("http://127.0.0.1:8123/").unwrap(),
+            &Endpoint::parse_insecure_http("http://127.0.0.1:8123/").unwrap(),
             &credentials,
             format,
         )
@@ -163,4 +163,43 @@ fn supports_arrow_ipc_file_output() {
         req.body().unwrap().as_bytes().unwrap(),
         b"SELECT 1\nFORMAT Arrow"
     );
+}
+
+#[test]
+fn default_endpoint_refuses_cleartext_including_loopback() {
+    for value in [
+        "http://db.example",
+        "http://127.0.0.1:8123/",
+        "HTTP://localhost",
+    ] {
+        assert!(matches!(
+            Endpoint::parse(value),
+            Err(antalya_rs::Error::InvalidEndpoint)
+        ));
+        assert!(Endpoint::parse_insecure_http(value).is_ok());
+    }
+    for value in [
+        "https://db.example",
+        "http://user:pass@db.example",
+        "http://localhost?x=y",
+        "http://localhost/#x",
+        "file:///tmp/x",
+    ] {
+        assert!(Endpoint::parse_insecure_http(value).is_err());
+    }
+    let endpoint = Endpoint::parse("https://db.example").unwrap();
+    let credentials = Credentials::bearer("secret").unwrap();
+    let http = reqwest::Client::new();
+    let query = Query::new("SELECT 1", "secure").unwrap();
+    for request in [
+        query
+            .build_request(&http, &endpoint, &credentials, Format::Json)
+            .unwrap(),
+        query
+            .build_command_request(&http, &endpoint, &credentials)
+            .unwrap(),
+    ] {
+        assert_eq!(request.url().scheme(), "https");
+        assert!(request.headers()["authorization"].is_sensitive());
+    }
 }

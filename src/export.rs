@@ -5,7 +5,7 @@ use crate::{
 };
 use crate::{execution::tracked, resources::Lane};
 use std::{
-    io::{Read, Seek, SeekFrom, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -30,9 +30,26 @@ pub enum Overwrite {
     Replace,
 }
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ExportOptions {
     pub overwrite: Overwrite,
+    /// Additional wire-byte ceiling. The smaller of this and
+    /// [`ExecutionLimits::max_total_bytes`] applies to the downloaded file.
     pub max_bytes: u64,
+}
+impl ExportOptions {
+    /// Choose whether publication may replace an existing file.
+    #[must_use]
+    pub fn overwrite(mut self, value: Overwrite) -> Self {
+        self.overwrite = value;
+        self
+    }
+    /// Limit wire bytes in addition to the configured execution ceiling.
+    #[must_use]
+    pub fn max_bytes(mut self, value: u64) -> Self {
+        self.max_bytes = value;
+        self
+    }
 }
 impl Default for ExportOptions {
     fn default() -> Self {
@@ -294,9 +311,20 @@ impl AntalyaClient {
             let data_permit = self.resources.acquire(Lane::Data, deadline).await?;
             metrics.queued += queued.elapsed();
             let (query, nonce, log_since) = tracked(self.scoped(&query));
-            let mut cursor = self.fetch_bytes(&query, format)?;
+            let mut cursor = query
+                .upstream(&self.upstream)
+                .with_setting(
+                    "output_format_arrow_compression_method",
+                    self.config.arrow_compression.setting(),
+                )
+                .with_setting("enable_http_compression", "0")
+                .fetch_bytes(format.as_str())
+                .map_err(|error| Error::from_upstream(Phase::Data, &error))?;
             let mut read_timer = crate::read_timeout::ReadTimer::new(self.config.read_timeout);
             let mut bytes = 0u64;
+            let wire_limit = options
+                .max_bytes
+                .min(self.config.execution_limits.max_total_bytes);
             let chunk_size = CHUNK_BYTES.min(self.resources.retained_capacity());
             loop {
                 let polled = Instant::now();
@@ -314,8 +342,7 @@ impl AntalyaClient {
                             .map_err(|_| Error::at(Phase::Data, Cause::LimitExceeded))?,
                     )
                     .ok_or(Error::at(Phase::Data, Cause::LimitExceeded))?;
-                if bytes > options.max_bytes || bytes > self.config.execution_limits.max_total_bytes
-                {
+                if bytes > wire_limit {
                     return Err(Error::at(Phase::Data, Cause::LimitExceeded));
                 }
                 for piece in chunk.chunks(chunk_size) {
@@ -341,7 +368,12 @@ impl AntalyaClient {
             let queued = Instant::now();
             let lease = self
                 .resources
-                .reserve_active(self.config.execution_limits.max_batch_bytes, deadline)
+                .reserve_active(
+                    self.config
+                        .read_reservation()
+                        .ok_or(Error::InvalidSetting)?,
+                    deadline,
+                )
                 .await?;
             let (reply, response) = oneshot::channel();
             send(&sender, Work::Validate { lease, reply }, deadline).await?;
@@ -430,84 +462,34 @@ fn validate_ipc(
     limits: ExecutionLimits,
     check: impl Fn() -> Result<(), Error>,
 ) -> Result<Validated, Error> {
-    let invalid = || Error::at(Phase::Validation, Cause::Decoder);
     let limited = || Error::at(Phase::Validation, Cause::LimitExceeded);
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| Error::from_io(Phase::Validation, &error))?;
     let mut result = Validated {
         rows: 0,
         batches: 0,
     };
     let mut total_bytes = 0u64;
-    let mut count =
-        |batch: Result<arrow_array::RecordBatch, arrow_schema::ArrowError>| -> Result<(), Error> {
-            check()?;
-            let batch = batch.map_err(|_| invalid())?;
-            let bytes =
-                crate::memory::batch_bytes(&batch, limits.max_batch_bytes).ok_or_else(limited)?;
-            result.rows = result
-                .rows
-                .checked_add(u64::try_from(batch.num_rows()).map_err(|_| limited())?)
-                .ok_or_else(limited)?;
-            result.batches = result.batches.checked_add(1).ok_or_else(limited)?;
-            total_bytes = total_bytes
-                .checked_add(u64::try_from(bytes).map_err(|_| limited())?)
-                .ok_or_else(limited)?;
-            if result.rows > limits.max_rows
-                || result.batches > limits.max_batches
-                || total_bytes > limits.max_total_bytes
-                || bytes > limits.max_batch_bytes
-            {
-                return Err(limited());
-            }
-            Ok(())
-        };
-    match format {
-        Format::Arrow => {
-            let reader =
-                arrow_ipc::reader::FileReader::try_new(file, None).map_err(|_| invalid())?;
-            for batch in reader {
-                count(batch)?;
-            }
+    let count = |batch: arrow_array::RecordBatch| -> Result<(), Error> {
+        check()?;
+        let bytes =
+            crate::memory::batch_bytes(&batch, limits.max_batch_bytes).ok_or_else(limited)?;
+        result.rows = result
+            .rows
+            .checked_add(u64::try_from(batch.num_rows()).map_err(|_| limited())?)
+            .ok_or_else(limited)?;
+        result.batches = result.batches.checked_add(1).ok_or_else(limited)?;
+        total_bytes = total_bytes
+            .checked_add(u64::try_from(bytes).map_err(|_| limited())?)
+            .ok_or_else(limited)?;
+        if result.rows > limits.max_rows
+            || result.batches > limits.max_batches
+            || total_bytes > limits.max_total_bytes
+            || bytes > limits.max_batch_bytes
+        {
+            return Err(limited());
         }
-        Format::ArrowStream => {
-            if file
-                .metadata()
-                .map_err(|error| Error::from_io(Phase::Validation, &error))?
-                .len()
-                < 8
-            {
-                return Err(invalid());
-            }
-            file.seek(SeekFrom::End(-8))
-                .map_err(|error| Error::from_io(Phase::Validation, &error))?;
-            let mut end = [0; 8];
-            file.read_exact(&mut end)
-                .map_err(|error| Error::from_io(Phase::Validation, &error))?;
-            if end != [255, 255, 255, 255, 0, 0, 0, 0] {
-                return Err(invalid());
-            }
-            file.seek(SeekFrom::Start(0))
-                .map_err(|error| Error::from_io(Phase::Validation, &error))?;
-            let mut reader = arrow_ipc::reader::StreamReader::try_new(&mut *file, None)
-                .map_err(|_| invalid())?;
-            for batch in &mut reader {
-                count(batch)?;
-            }
-            drop(reader);
-            if file
-                .stream_position()
-                .map_err(|error| Error::from_io(Phase::Validation, &error))?
-                != file
-                    .metadata()
-                    .map_err(|error| Error::from_io(Phase::Validation, &error))?
-                    .len()
-            {
-                return Err(invalid());
-            }
-        }
-        Format::Json => return Err(invalid()),
-    }
+        Ok(())
+    };
+    crate::execution::decode_export(file, format, limits, &check, count)?;
     check()?;
     Ok(result)
 }

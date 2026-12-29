@@ -15,9 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(2)
         .unwrap_or_else(|| "result.arrow".into());
     let client = AntalyaClient::new(Config::new(
-        Endpoint::parse(
-            &std::env::var("ANTALYA_URL").unwrap_or_else(|_| "http://127.0.0.1:8123".into()),
-        )?,
+        Endpoint::parse(&std::env::var("ANTALYA_URL")?)?,
         Credentials::bearer(&std::env::var("ANTALYA_TOKEN")?)?,
     ))?;
     let query = Query::new(

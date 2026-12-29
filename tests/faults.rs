@@ -46,7 +46,9 @@ fn fixture(
     truncated_http: bool,
 ) -> (AntalyaClient, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
     let terminal = terminal.as_bytes().to_vec();
     let task = std::thread::spawn(move || {
         let mut execution_marker = String::new();
@@ -239,10 +241,9 @@ async fn invalid_truncated_and_trailing_ipc_preserve_existing_destination() {
                         Query::new("SELECT 1", "bad-export").unwrap(),
                         format,
                         &path,
-                        ExportOptions {
-                            overwrite: Overwrite::Replace,
-                            max_bytes: 4096
-                        }
+                        ExportOptions::default()
+                            .overwrite(Overwrite::Replace)
+                            .max_bytes(4096)
                     )
                     .await
                     .is_err()
@@ -304,10 +305,7 @@ async fn bounded_export_and_no_overwrite_are_enforced() {
                 Query::new("SELECT 1", "limit-1").unwrap(),
                 Format::ArrowStream,
                 &path,
-                ExportOptions {
-                    overwrite: Overwrite::Forbid,
-                    max_bytes: 1
-                }
+                ExportOptions::default().overwrite(Overwrite::Forbid).max_bytes(1)
             )
             .await,
         Err(error) if error.kind() == ErrorKind::LimitExceeded
@@ -384,7 +382,9 @@ async fn empty_kill_ack_without_terminal_server_remains_unknown() -> Result<(), 
 #[tokio::test]
 async fn readonly_completion_polls_after_flush_is_denied() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
     let body = ipc(Format::ArrowStream);
     let task = std::thread::spawn(move || {
         for (i, stream) in listener.incoming().take(4).enumerate() {
@@ -424,7 +424,7 @@ async fn readonly_completion_polls_after_flush_is_denied() {
 #[tokio::test]
 async fn authorized_execution_rejects_target_format_and_database_changes_before_network() {
     use antalya_rs::{AuthorizationContext, AuthorizedRequest};
-    let endpoint = Endpoint::parse("http://127.0.0.1:1").unwrap();
+    let endpoint = Endpoint::parse_insecure_http("http://127.0.0.1:1").unwrap();
     for (target, format, database) in [
         ("http://127.0.0.1:2", Format::ArrowStream, None),
         ("http://127.0.0.1:1", Format::Json, None),
@@ -437,7 +437,7 @@ async fn authorized_execution_rejects_target_format_and_database_changes_before_
         let client = AntalyaClient::new(config).unwrap();
         let request = AuthorizedRequest::new(
             Query::new("SELECT 1", "frozen-1").unwrap(),
-            Endpoint::parse(target).unwrap(),
+            Endpoint::parse_insecure_http(target).unwrap(),
             format,
             AuthorizationContext {
                 receipt_id: "receipt".into(),
@@ -456,7 +456,8 @@ async fn upstream_database_is_resolved_once_without_duplicate_url_keys() {
     for database in [None, Some("override")] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint =
-            Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
         let task = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0; 8192];
@@ -501,7 +502,9 @@ async fn upstream_database_is_resolved_once_without_duplicate_url_keys() {
 async fn identity_and_data_share_one_operation_deadline() {
     use antalya_rs::{AuthorizationContext, AuthorizedRequest};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
     let target = endpoint.clone();
     let task = std::thread::spawn(move || {
         for (i, connection) in listener.incoming().take(2).enumerate() {
@@ -569,7 +572,9 @@ async fn query_finish_cannot_validate_missing_schema_or_lost_whole_batches() {
 #[tokio::test]
 async fn cancellation_race_cannot_turn_undrained_results_into_success() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
     let task = std::thread::spawn(move || {
         for (i, connection) in listener.incoming().take(4).enumerate() {
             let mut stream = connection.unwrap();
@@ -606,11 +611,31 @@ async fn cancellation_race_cannot_turn_undrained_results_into_success() {
     task.join().unwrap();
 }
 #[tokio::test]
+async fn successful_http_reply_cannot_hide_a_failed_command() {
+    for strict in [true, false] {
+        let (client, task) = fixture(Vec::new(), 3, FAILED, false);
+        let query = Query::new("CREATE DATABASE demo", "late-ddl-failure").unwrap();
+        let report = if strict {
+            let error = client.execute_command(query).await.unwrap_err();
+            assert!(matches!(error, antalya_rs::CommandError::Failed(_)));
+            error.report().unwrap().clone()
+        } else {
+            client.execute_command_report(query).await.unwrap()
+        };
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.metrics.last_error, None);
+        assert_eq!(report.ensure_success(), Err(antalya_rs::Error::QueryFailed));
+        task.join().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn command_transport_errors_require_terminal_evidence() {
-    for terminal in [SUCCESS, FAILED, UNKNOWN] {
+    for terminal in [SUCCESS, FAILED, CANCELLED, UNKNOWN] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint =
-            Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
         let task = std::thread::spawn(move || {
             for (i, connection) in listener.incoming().take(3).enumerate() {
                 let mut stream = connection.unwrap();
@@ -640,20 +665,22 @@ async fn command_transport_errors_require_terminal_evidence() {
                 .timeout(Duration::from_secs(2)),
         )
         .unwrap();
-        let outcome = client
+        let result = client
             .execute_command(Query::new("CREATE DATABASE demo", "command-1").unwrap())
-            .await
-            .unwrap();
-        assert_eq!(
-            outcome.outcome,
-            if terminal == SUCCESS {
-                Outcome::Succeeded
-            } else if terminal == FAILED {
-                Outcome::Failed
-            } else {
-                Outcome::Unknown
-            }
-        );
+            .await;
+        use antalya_rs::CommandError;
+        let (report, expected) = match (terminal, result) {
+            (SUCCESS, Ok(report)) => (report, Outcome::Succeeded),
+            (FAILED, Err(CommandError::Failed(report))) => (*report, Outcome::Failed),
+            (CANCELLED, Err(CommandError::Cancelled(report))) => (*report, Outcome::Cancelled),
+            (UNKNOWN, Err(CommandError::Unknown(report))) => (*report, Outcome::Unknown),
+            (_, other) => panic!("unexpected command result {other:?}"),
+        };
+        assert_eq!(report.outcome, expected);
+        assert!(report.metrics.last_error.is_some());
+        assert_eq!(report.metrics.flush_attempts, 1);
+        assert!(report.metrics.polls >= 1);
+        assert_eq!(report.ensure_success().is_ok(), terminal == SUCCESS);
         task.join().unwrap();
     }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Opt-in Zstd preflight. Never send compressed buffers to Arrow until every
+//! IPC compression preflight. Never send compressed buffers to Arrow until every
 //! declared expansion and the schema/layout/dictionary budget has been checked.
 //! Arrow's Zstd codec uses bounded single-shot decompression (unlike its LZ4 path).
 use crate::{Cause, Error, Phase};
@@ -7,6 +7,12 @@ use arrow_buffer::Buffer;
 use arrow_ipc::{Message, MessageHeader};
 
 const METADATA_CAP: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Profile {
+    Zstd,
+    Export,
+}
 
 enum Stage {
     Prefix,
@@ -20,6 +26,7 @@ pub(super) struct Guard {
     ended: bool,
     failed: bool,
     limit: usize,
+    profile: Profile,
     metadata: crate::execution::transport::MeasuredMetadataGuard,
 }
 impl Guard {
@@ -31,7 +38,14 @@ impl Guard {
             ended: false,
             failed: false,
             limit,
+            profile: Profile::Zstd,
             metadata: crate::execution::transport::MeasuredMetadataGuard::new(limit),
+        }
+    }
+    pub(super) fn for_export(limit: usize) -> Self {
+        Self {
+            profile: Profile::Export,
+            ..Self::new(limit)
         }
     }
     pub(super) fn finish(&self) -> Result<(), Error> {
@@ -112,7 +126,7 @@ impl Guard {
                 Stage::Body { prefix, metadata } => {
                     let msg = message(&self.bytes[prefix..prefix + metadata])?;
                     let body = &self.bytes[prefix + metadata..];
-                    validate(msg, body, self.limit, &mut self.metadata)?;
+                    validate(msg, body, self.limit, self.profile, &mut self.metadata)?;
                     self.target = 4;
                     self.stage = Stage::Prefix;
                     return Ok(Some(std::mem::take(&mut self.bytes).into()));
@@ -121,7 +135,7 @@ impl Guard {
         }
     }
 }
-fn message(bytes: &[u8]) -> Result<Message<'_>, Error> {
+pub(super) fn message(bytes: &[u8]) -> Result<Message<'_>, Error> {
     let options = flatbuffers::VerifierOptions {
         max_depth: 32,
         max_tables: 4096,
@@ -130,10 +144,11 @@ fn message(bytes: &[u8]) -> Result<Message<'_>, Error> {
     };
     arrow_ipc::root_as_message_with_opts(&options, bytes).map_err(|_| bad())
 }
-fn validate(
+pub(super) fn validate(
     msg: Message<'_>,
     body: &[u8],
     cap: usize,
+    profile: Profile,
     guard: &mut crate::execution::transport::MeasuredMetadataGuard,
 ) -> Result<(), Error> {
     let dictionary = msg.header_as_dictionary_batch();
@@ -145,8 +160,10 @@ fn validate(
     let Some(compression) = batch.compression() else {
         return guard.validate(msg, body.len());
     };
+    let lz4 =
+        profile == Profile::Export && compression.codec() == arrow_ipc::CompressionType::LZ4_FRAME;
     if msg.version() != arrow_ipc::MetadataVersion::V5
-        || compression.codec() != arrow_ipc::CompressionType::ZSTD
+        || (!lz4 && compression.codec() != arrow_ipc::CompressionType::ZSTD)
         || compression.method() != arrow_ipc::BodyCompressionMethod::BUFFER
     {
         return Err(bad());
@@ -180,6 +197,22 @@ fn validate(
         expanded = expanded.checked_add(size).ok_or_else(limit)?;
         if expanded > cap {
             return Err(limit());
+        }
+        // Arrow uses read_to_end for LZ4. Check the real expansion with the
+        // same decoder and a hard stop, even if the prefix understates it.
+        // An IPC length of -1 marks an uncompressed buffer.
+        if lz4 && len != 0 && body[start..start + 8] != (-1_i64).to_le_bytes() {
+            use std::io::Read;
+            let decoder = lz4_flex::frame::FrameDecoder::new(&body[start + 8..stop]);
+            let expected = u64::try_from(size).map_err(|_| limit())?;
+            let actual = std::io::copy(
+                &mut decoder.take(expected.saturating_add(1)),
+                &mut std::io::sink(),
+            )
+            .map_err(|_| bad())?;
+            if actual != expected {
+                return Err(bad());
+            }
         }
         buffers.push(arrow_ipc::Buffer::new(offset as i64, size as i64));
     }

@@ -23,15 +23,16 @@ fn http() -> reqwest::Client {
 fn client(token: &str) -> AntalyaClient {
     AntalyaClient::new(
         Config::new(
-            Endpoint::parse(&env("ANTALYA_TEST_URL")).unwrap(),
+            Endpoint::parse_insecure_http(&env("ANTALYA_TEST_URL")).unwrap(),
             Credentials::bearer(token).unwrap(),
         )
         .timeout(Duration::from_secs(25))
-        .terminal_policy(TerminalPolicy {
-            strategy: TerminalStrategy::ObserveOnly,
-            initial_delay: Duration::from_millis(100),
-            max_delay: Duration::from_millis(500),
-        }),
+        .terminal_policy(
+            TerminalPolicy::default()
+                .strategy(TerminalStrategy::ObserveOnly)
+                .initial_delay(Duration::from_millis(100))
+                .max_delay(Duration::from_millis(500)),
+        ),
     )
     .unwrap()
 }
@@ -135,7 +136,7 @@ async fn catalog_create_and_exception_mask_credentials_in_response_metadata_and_
         let route = if succeeds { "success" } else { "failure" };
         let ddl = Catalog::new(
             Identifier::new(&name).unwrap(),
-            Endpoint::parse(&format!("{stub_endpoint}{route}/")).unwrap(),
+            Endpoint::parse_insecure_http(&format!("{stub_endpoint}{route}/")).unwrap(),
             "qualification",
             Credentials::bearer(&canary).unwrap(),
         )
@@ -217,7 +218,7 @@ async fn capability_helpers_parse_on_each_supported_fixture() {
     let statements = [
         Catalog::new(
             Identifier::new("catalog_parse").unwrap(),
-            Endpoint::parse("http://127.0.0.1:9/").unwrap(),
+            Endpoint::parse_insecure_http("http://127.0.0.1:9/").unwrap(),
             "warehouse",
             Credentials::bearer("synthetic-parser-only").unwrap(),
         )

@@ -14,6 +14,7 @@ pub(super) struct FramedSource {
     response: Option<Response>,
     pending_error: Option<Pin<Box<dyn Future<Output = Error> + Send>>>,
     query_id: String,
+    pub(super) exception_code: Option<u32>,
     chunk: Bytes,
     offset: usize,
     line: Vec<u8>,
@@ -45,6 +46,7 @@ impl FramedSource {
             response: None,
             pending_error: None,
             query_id: query.id,
+            exception_code: None,
             chunk: Bytes::new(),
             offset: 0,
             line: Vec::new(),
@@ -95,7 +97,20 @@ impl FramedSource {
                     ),
                 )));
             } else {
-                validate_headers(response.headers(), &self.query_id)?;
+                if let Err(error) = validate_headers(response.headers(), &self.query_id) {
+                    if error.cause() == Some(Cause::QueryFailed) {
+                        let mut codes = response
+                            .headers()
+                            .get_all("x-clickhouse-exception-code")
+                            .iter();
+                        self.exception_code = codes
+                            .next()
+                            .filter(|_| codes.next().is_none())
+                            .and_then(|code| crate::error::parse_server_code(code.as_bytes()))
+                            .filter(|code| *code != 0);
+                    }
+                    return Err(error);
+                }
                 self.response = Some(response);
             }
         }
@@ -195,6 +210,10 @@ impl FramedSource {
             .and_then(Value::as_str)
             .ok_or_else(invalid)?;
         if kind == "exception" && map.contains_key("exception") {
+            self.exception_code = map["exception"]
+                .as_str()
+                .and_then(|message| crate::error::body_server_code(message.as_bytes()))
+                .filter(|code| *code != 0);
             return Err(Error::at(Phase::Control, Cause::QueryFailed));
         }
         if self.terminal.is_some() {
@@ -364,7 +383,7 @@ mod chunk_tests {
     use super::*;
     fn source() -> FramedSource {
         let client = AntalyaClient::new(crate::Config::new(
-            crate::Endpoint::parse("http://localhost:1").unwrap(),
+            crate::Endpoint::parse_insecure_http("http://localhost:1").unwrap(),
             crate::Credentials::bearer("test").unwrap(),
         ))
         .unwrap();
@@ -470,7 +489,7 @@ mod chunk_tests {
     #[test]
     fn coalesced_and_fragmented_http_chunks_accept_the_same_packets() {
         let client = AntalyaClient::new(crate::Config::new(
-            crate::Endpoint::parse("http://localhost:1").unwrap(),
+            crate::Endpoint::parse_insecure_http("http://localhost:1").unwrap(),
             crate::Credentials::bearer("test").unwrap(),
         ))
         .unwrap();

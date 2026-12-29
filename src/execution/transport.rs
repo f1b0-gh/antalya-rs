@@ -221,18 +221,6 @@ impl PreparedExecution {
         })
     }
 }
-fn execution_receipt(execution: &Execution) -> Result<RecoveryReceipt, Error> {
-    RecoveryReceipt::restore(
-        execution.client.config.endpoint.clone(),
-        execution.query.id.clone(),
-        execution.nonce.clone(),
-        execution.principal.clone().ok_or(Error::InvalidRequest)?,
-    )
-    .map(|mut receipt| {
-        receipt.log_since = execution.log_since;
-        receipt
-    })
-}
 impl ReadyExecution {
     pub(super) fn check_receiver_deadline(&self, before: u64) -> Result<(), TransportError> {
         self.execution
@@ -245,7 +233,7 @@ impl ReadyExecution {
             .map_err(TransportError::Receiver)
     }
     pub fn recovery_receipt(&self) -> Result<RecoveryReceipt, Error> {
-        execution_receipt(&self.execution)
+        self.execution.receipt()
     }
 
     /// Admit exactly once to the ready transport before returning. No I/O is
@@ -335,7 +323,7 @@ pub struct AdmittedResponse {
 }
 impl AdmittedResponse {
     pub fn recovery_receipt(&self) -> Result<RecoveryReceipt, Error> {
-        execution_receipt(&self.execution)
+        self.execution.receipt()
     }
     pub fn wire_bytes(&self) -> u64 {
         self.received
@@ -526,7 +514,8 @@ impl Drop for AdmittedResponse {
         if !self.termination_proven
             && let Some(permit) = self.permit.take()
         {
-            permit.forget();
+            self.discard();
+            self.execution.quarantine(permit);
         }
     }
 }

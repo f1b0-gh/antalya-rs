@@ -156,7 +156,7 @@ impl Server {
     fn new(steps: Vec<Step>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let endpoint = Endpoint::parse(&format!("http://{address}")).unwrap();
+        let endpoint = Endpoint::parse_insecure_http(&format!("http://{address}")).unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let observed = requests.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -207,16 +207,13 @@ impl Server {
         AntalyaClient::new(
             Config::new(self.endpoint.clone(), Credentials::bearer("token").unwrap())
                 .timeout(timeout)
-                .resources(ResourceLimits {
-                    max_retained_bytes: 1024,
-                    max_control_queries: 1,
-                    max_queued_queries: 0,
-                    ..ResourceLimits::default()
-                })
-                .execution_limits(ExecutionLimits {
-                    max_batch_bytes: 1024,
-                    ..ExecutionLimits::default()
-                }),
+                .resources(
+                    ResourceLimits::default()
+                        .max_retained_bytes(1024)
+                        .max_control_queries(1)
+                        .max_queued_queries(0),
+                )
+                .execution_limits(ExecutionLimits::default().max_batch_bytes(1024)),
         )
         .unwrap()
     }
@@ -457,11 +454,11 @@ async fn terminal_timeout_retains_interrupted_backoff_duration() {
             Credentials::bearer("token").unwrap(),
         )
         .timeout(Duration::from_secs(1))
-        .terminal_policy(TerminalPolicy {
-            initial_delay: Duration::from_secs(2),
-            max_delay: Duration::from_secs(2),
-            ..TerminalPolicy::default()
-        }),
+        .terminal_policy(
+            TerminalPolicy::default()
+                .initial_delay(Duration::from_secs(2))
+                .max_delay(Duration::from_secs(2)),
+        ),
     )
     .unwrap();
     let mut execution = client.fetch_arrow(query("timeout-backoff")).await.unwrap();

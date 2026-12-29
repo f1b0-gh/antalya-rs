@@ -8,9 +8,24 @@ pub(crate) type Connector =
 pub(crate) type Connector = hyper_util::client::legacy::connect::HttpConnector;
 /// Connection reuse options applied to both HTTP clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PoolOptions {
     pub max_idle_per_host: usize,
     pub idle_timeout: Duration,
+}
+impl PoolOptions {
+    /// Limit idle connections per host. Zero disables reuse.
+    #[must_use]
+    pub fn max_idle_per_host(mut self, value: usize) -> Self {
+        self.max_idle_per_host = value;
+        self
+    }
+    /// Set the idle connection lifetime in both pools.
+    #[must_use]
+    pub fn idle_timeout(mut self, value: Duration) -> Self {
+        self.idle_timeout = value;
+        self
+    }
 }
 impl Default for PoolOptions {
     fn default() -> Self {
@@ -23,8 +38,10 @@ impl Default for PoolOptions {
 
 /// Shared limits across every clone of a client. Queue capacity is per lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ResourceLimits {
-    /// Maximum admitted query lifetimes, independently of byte capacity.
+    /// Maximum locally admitted query lifetimes, independently of byte capacity.
+    /// Dropping an ordinary execution can release admission while the server is still running.
     /// Defaults admit 16 queries but fund four pending high-level batch reads.
     pub max_active_queries: usize,
     /// Zero refuses an operation immediately when its lane is full.
@@ -34,6 +51,38 @@ pub struct ResourceLimits {
     /// Shared budget for pending read reservations, retained output and export buffers.
     /// Tune together with `ExecutionLimits::max_batch_bytes` and `max_active_queries`.
     pub max_retained_bytes: usize,
+}
+impl ResourceLimits {
+    /// Limit concurrent locally admitted queries across client clones.
+    #[must_use]
+    pub fn max_active_queries(mut self, value: usize) -> Self {
+        self.max_active_queries = value;
+        self
+    }
+    /// Limit queued requests per lane. Zero refuses requests when capacity is full.
+    #[must_use]
+    pub fn max_queued_queries(mut self, value: usize) -> Self {
+        self.max_queued_queries = value;
+        self
+    }
+    /// Limit concurrent control requests independently of the data lane.
+    #[must_use]
+    pub fn max_control_queries(mut self, value: usize) -> Self {
+        self.max_control_queries = value;
+        self
+    }
+    /// Limit concurrent export workers.
+    #[must_use]
+    pub fn max_export_tasks(mut self, value: usize) -> Self {
+        self.max_export_tasks = value;
+        self
+    }
+    /// Set the shared byte budget for pending reads, retained results and exports.
+    #[must_use]
+    pub fn max_retained_bytes(mut self, value: usize) -> Self {
+        self.max_retained_bytes = value;
+        self
+    }
 }
 impl Default for ResourceLimits {
     fn default() -> Self {
@@ -69,16 +118,44 @@ impl ResourceLimits {
 
 /// Per-execution bounds. Counts are checked before a batch is returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ExecutionLimits {
     pub max_rows: u64,
     pub max_batches: u64,
-    /// Sum of retained Arrow storage charges across batches, not wire bytes.
+    /// Sum of Arrow storage charges across batches. Exports and admitted
+    /// responses also enforce this ceiling separately on wire bytes.
     pub max_total_bytes: u64,
     /// Allocation capacities deduplicated within a batch, plus conservative
     /// array metadata. Independently retained batches are charged separately.
     /// High-level reads reserve this amount before polling the network; Zstd
     /// reads reserve twice this amount plus 512 KiB for bounded staging.
     pub max_batch_bytes: usize,
+}
+impl ExecutionLimits {
+    /// Set the maximum number of rows for one execution.
+    #[must_use]
+    pub fn max_rows(mut self, value: u64) -> Self {
+        self.max_rows = value;
+        self
+    }
+    /// Set the maximum number of batches for one execution.
+    #[must_use]
+    pub fn max_batches(mut self, value: u64) -> Self {
+        self.max_batches = value;
+        self
+    }
+    /// Limit cumulative Arrow storage and, for admitted responses and exports, wire bytes.
+    #[must_use]
+    pub fn max_total_bytes(mut self, value: u64) -> Self {
+        self.max_total_bytes = value;
+        self
+    }
+    /// Limit a single batch and set the basis for read reservations.
+    #[must_use]
+    pub fn max_batch_bytes(mut self, value: usize) -> Self {
+        self.max_batch_bytes = value;
+        self
+    }
 }
 impl Default for ExecutionLimits {
     fn default() -> Self {
@@ -91,15 +168,15 @@ impl Default for ExecutionLimits {
     }
 }
 
-/// IPC compression for high-level Arrow executions only. Raw/admitted APIs
-/// keep their uncompressed contract. Per-query settings cannot override this.
+/// Requested IPC compression for high-level Arrow executions and exports.
+/// Admitted transport requests uncompressed data. Raw requests manage their own settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ArrowCompression {
     #[default]
     None,
     /// Bounded Zstd preflight; requires room for twice max_batch_bytes plus
     /// 512 KiB metadata scratch in the shared retained-byte budget per read.
-    /// LZ4 is deliberately unsupported by this bounded profile.
+    /// High-level streaming rejects LZ4. Exports validate both supported file codecs.
     Zstd,
 }
 impl ArrowCompression {
@@ -128,10 +205,31 @@ pub enum TerminalStrategy {
 
 /// Bounded polling delays after a terminal proof is not yet visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TerminalPolicy {
     pub strategy: TerminalStrategy,
     pub initial_delay: Duration,
     pub max_delay: Duration,
+}
+impl TerminalPolicy {
+    /// Choose how the client confirms completion.
+    #[must_use]
+    pub fn strategy(mut self, value: TerminalStrategy) -> Self {
+        self.strategy = value;
+        self
+    }
+    /// Set the first polling delay. It must be positive and at most the maximum delay.
+    #[must_use]
+    pub fn initial_delay(mut self, value: Duration) -> Self {
+        self.initial_delay = value;
+        self
+    }
+    /// Cap the backoff between terminal proof lookups.
+    #[must_use]
+    pub fn max_delay(mut self, value: Duration) -> Self {
+        self.max_delay = value;
+        self
+    }
 }
 impl Default for TerminalPolicy {
     fn default() -> Self {
@@ -198,7 +296,7 @@ impl Config {
         self.terminal_policy = policy;
         self
     }
-    /// Opt in to bounded IPC compression for high-level Arrow executions.
+    /// Request IPC compression for high-level Arrow executions and exports.
     /// Defaults to uncompressed. Does not enable HTTP content compression.
     pub fn arrow_compression(mut self, compression: ArrowCompression) -> Self {
         self.arrow_compression = compression;

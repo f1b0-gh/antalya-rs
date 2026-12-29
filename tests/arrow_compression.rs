@@ -104,17 +104,11 @@ async fn default_still_requests_none_and_refuses_compressed_response() {
 #[test]
 fn compression_staging_must_fit_shared_capacity_before_dispatch() {
     let config = Config::new(
-        Endpoint::parse("http://127.0.0.1:1").unwrap(),
+        Endpoint::parse_insecure_http("http://127.0.0.1:1").unwrap(),
         Credentials::bearer("token").unwrap(),
     )
-    .execution_limits(ExecutionLimits {
-        max_batch_bytes: 131072,
-        ..Default::default()
-    })
-    .resources(ResourceLimits {
-        max_retained_bytes: 262144,
-        ..Default::default()
-    });
+    .execution_limits(ExecutionLimits::default().max_batch_bytes(131072))
+    .resources(ResourceLimits::default().max_retained_bytes(262144));
     assert!(AntalyaClient::new(config.clone()).is_ok());
     assert!(AntalyaClient::new(config.arrow_compression(ArrowCompression::Zstd)).is_err());
 }
@@ -122,17 +116,14 @@ fn compression_staging_must_fit_shared_capacity_before_dispatch() {
 #[tokio::test]
 #[ignore = "requires native Antalya fixture; supports both log and framed terminal policies"]
 async fn native_zstd_values_and_late_errors() -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
+    let endpoint = Endpoint::parse_insecure_http(&std::env::var("ANTALYA_TEST_URL")?)?;
     let credentials = Credentials::bearer(&std::env::var("ANTALYA_TEST_TOKEN")?)?;
     for strategy in [TerminalStrategy::FlushFirst, TerminalStrategy::InBand] {
         let client = AntalyaClient::new(
             Config::new(endpoint.clone(), credentials.clone())
                 .timeout(Duration::from_secs(30))
                 .arrow_compression(ArrowCompression::Zstd)
-                .terminal_policy(TerminalPolicy {
-                    strategy,
-                    ..Default::default()
-                }),
+                .terminal_policy(TerminalPolicy::default().strategy(strategy)),
         )?;
         for rows in [0, 4096] {
             let mut execution = client.fetch_arrow(Query::new(

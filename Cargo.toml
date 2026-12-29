@@ -1,7 +1,7 @@
 [package]
 publish = ["kellnr", "crates-io"]
 name = "antalya-rs"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "Apache-2.0"
@@ -16,8 +16,8 @@ exclude = [".local/**", "**/__pycache__/**"]
 all-features = true
 
 [features]
-default = ["arrow"]
-arrow = ["dep:clickhouse", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:tokio", "dep:serde_json", "dep:tempfile", "dep:uuid", "dep:hyper-util", "dep:hyper", "dep:tower-service", "dep:flatbuffers", "dep:arrow-buffer", "dep:base64", "dep:serde"]
+default = ["arrow", "tls"]
+arrow = ["dep:clickhouse", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:lz4_flex", "dep:tokio", "dep:serde_json", "dep:tempfile", "dep:uuid", "dep:hyper-util", "dep:hyper", "dep:tower-service", "dep:flatbuffers", "dep:arrow-buffer", "dep:base64", "dep:serde"]
 tls = ["reqwest/rustls", "dep:hyper-rustls", "dep:rustls", "clickhouse?/rustls-tls-aws-lc", "clickhouse?/rustls-tls-native-roots"]
 
 [dependencies]
@@ -31,6 +31,8 @@ arrow-schema = { version = "=59.3.3", optional = true }
 # Compatible with arrow-ipc's FlatBuffers 25 requirement; verifier types are shared.
 flatbuffers = { version = "25.12.19", optional = true, default-features = false, features = ["std"] }
 arrow-ipc = { version = "=59.3.3", features = ["lz4", "zstd"], optional = true }
+# Match arrow-ipc's frame decoder to preflight LZ4 exports before read_to_end.
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "frame"], optional = true }
 tokio = { version = "1.54.1", features = ["time", "sync", "rt"], optional = true }
 serde_json = { version = "1", optional = true }
 base64 = { version = "0.23.1", default-features = false, features = ["std"], optional = true }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Measured high-level Arrow path. The admitted transport remains independent.
 mod compressed;
+mod export;
+pub(crate) use export::decode_export;
 #[cfg(test)]
 mod compressed_tests;
 mod framing;
@@ -75,6 +77,12 @@ impl MeasuredCursor {
     }
     pub(super) fn schema(&self) -> Option<SchemaRef> {
         self.decoder.schema()
+    }
+    pub(super) fn exception_code(&self) -> Option<u32> {
+        match &self.source {
+            Source::Plain(_) => None,
+            Source::Framed(source) => source.exception_code,
+        }
     }
     pub(super) fn terminal(&self) -> Option<Progress> {
         match &self.source {

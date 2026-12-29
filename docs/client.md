@@ -1,6 +1,6 @@
 # Client guide
 
-[Getting started](../README.md) · [Testing](testing.md)
+[Getting started](../README.md) · [Migrating to 0.2](compatibility.md) · [Testing](testing.md)
 
 Start with `fetch_arrow` and `next_batch`, `execute_command` for DDL, or `export`
 for validated files. The prepared/admitted APIs support applications that persist
@@ -9,10 +9,15 @@ intent and authorize dispatch and recovery separately.
 ## Configuration and credentials
 
 `Config` sets the endpoint, bearer credentials, database and operation timeout.
-Query-local settings apply only to that query. Enable `tls` for HTTPS with system
-trust. Configured transports disable redirects, proxy discovery and automatic
+Query-local settings apply only to that query. The default `tls` feature enables
+HTTPS with system trust. Configured transports disable redirects, proxy discovery and automatic
 retries. `Config::pool` sets idle connection limits for both HTTP transports;
 defaults are two connections per host with a two-second idle lifetime.
+
+Both `Endpoint::parse(url)?` and `Endpoint::parse_https(url)?` require HTTPS.
+Only use `Endpoint::parse_insecure_http(url)?` for isolated HTTP fixtures. A plain
+HTTP connection exposes bearer tokens and query data to anyone on the path.
+See [RFC 6750, section 5.3](https://www.rfc-editor.org/rfc/rfc6750#section-5.3).
 
 Reuse the client. Clones share connection pools, admission lanes and the byte
 budget. `client.with_bearer(new_token)?` creates a view with new credentials and
@@ -29,6 +34,14 @@ Supply application-approved SQL without a trailing semicolon or FORMAT clause.
 `Query::parameter` accepts strings or a `Parameter::{String,Int64,UInt64,Bool,Null}`.
 Match the SQL placeholder type, for example `{value:Nullable(Int64)}`. String
 escaping distinguishes a literal backslash-N from the server's null encoding.
+
+To bound work at the server, apply `query.max_execution_time(30)?` before host
+authorization. The argument is a positive number of seconds. The helper sets
+`max_execution_time`, `timeout_before_checking_execution_speed=0` and
+`timeout_overflow_mode=throw` together. Review later settings for overrides.
+[ClickHouse checks elapsed time at processing points](https://clickhouse.com/resources/engineering/high-concurrency-sizing-user-analytics),
+so a query can exceed the requested time. Keep a client deadline with room for
+completion checks. The helper is opt-in because accounts may restrict settings.
 
 For HTTP request construction without Arrow, disable default features and use
 `Query::build_request` or `build_command_request`. The latter omits FORMAT for
@@ -68,6 +81,10 @@ issues KILL for the query ID and private marker, then verifies termination; it
 requires KILL permission. If cancellation races with server success, discarded
 output remains unconfirmed and can be reconciled separately.
 
+`max_active_queries` limits local admission. Dropping an ordinary execution
+releases its local slot without sending KILL. Use server-side workload limits
+to bound total server concurrency across clients and abandoned requests.
+
 Three contracts apply throughout the API:
 
 - Received batches are provisional until completion is confirmed. Transport EOF
@@ -78,6 +95,11 @@ Three contracts apply throughout the API:
   authenticate requests; a receipt records identity rather than granting access.
 
 ## Resource limits and diagnostics
+
+Start with `ResourceLimits::default()` and `ExecutionLimits::default()`, then
+chain setters such as `.max_active_queries(4)` and `.max_rows(10_000)` on the
+respective values. Attach them with `Config::resources` and
+`Config::execution_limits`. The client validates these settings together.
 
 `Config::timeout` bounds the entire operation, including admission, time spent
 processing batches, and completion verification. The default is 60 seconds.
@@ -141,11 +163,31 @@ failures. Phases overlap: use the total duration rather than adding phase values
 `Error::kind()` gives a category; `phase()`, `cause()` and `source()` provide
 sanitized diagnostics. Errors preserve HTTP status, numeric server codes and
 static explanations for common codes. Raw server text is omitted because it can
-contain SQL or credentials. Use the query ID to investigate server logs.
+contain SQL or credentials. `execution.server_exception_code()` exposes a numeric
+code when present, including a leading code in a framed exception. Use the query
+ID to investigate server logs.
 
-`execute_command()` returns a `CommandReport`; inspect `outcome` and
-`metrics.last_error`. Setting or privilege refusals return an `Unknown` report
-with the server code immediately, without polling for a missing terminal record.
+For DDL, `execute_command` returns a report only on confirmed success.
+
+```rust,no_run
+# use antalya_rs::{AntalyaClient, CommandError, Query};
+# async fn run(client: &AntalyaClient, query: Query) -> Result<(), CommandError> {
+let report = client.execute_command(query).await?;
+println!("Confirmed in {:?}", report.metrics.total);
+# Ok(())
+# }
+```
+
+`CommandError::BeforeDispatch` carries a local refusal. The `Failed`,
+`Cancelled` and `Unknown` variants carry the attempted command's report.
+Use `error.report()` to inspect timings and `metrics.last_error`. A timeout
+during dispatch and a setting or privilege refusal yield `Unknown`.
+
+Choose `execute_command_report` if you want to handle all outcomes explicitly.
+Only pre-dispatch failures return `Err` from that method. Check the returned
+`outcome` or call `report.ensure_success()?` before relying on command effects.
+Never call one method to retry the other after a lost reply.
+Use a [prepared command](#commands-and-durable-side-effects) for reconciliation.
 
 ## Validated IPC exports
 
@@ -154,7 +196,21 @@ private temporary storage, enforces `max_bytes`, validates Arrow batches and
 completion, then publishes atomically. `Overwrite::Forbid` is the default.
 `Replace` overwrites only after validation. Bounded blocking workers perform
 filesystem operations. A two-message queue carries charged copies of at most
-64 KiB; validation reserves a maximum-batch allowance.
+64 KiB. Validation reserves the same allowance as one high-level batch read.
+
+The effective file limit is the smaller of `ExportOptions::max_bytes` (1 GiB)
+and `ExecutionLimits::max_total_bytes` (512 MiB), so **the default is 512 MiB**.
+The latter also limits cumulative decoded storage. The default 1,000,000 rows,
+65,536 batches and 16 MiB per batch still apply. To allow larger reports, set
+the relevant execution limits as well as the file limit.
+
+Exports request uncompressed IPC by default or Zstd with `Config::arrow_compression`.
+They retain the received bytes. Validation checks schema, layouts, dictionaries
+and declared expansion before decoding. IPC messages allow 64 KiB of metadata.
+File footers are capped at the larger of 64 KiB and `max_batch_bytes`. For
+compatibility with servers returning compressed IPC, exports accept Zstd and
+LZ4 frames. LZ4 output is counted with a bounded read before Arrow decodes it.
+Codec scratch, footer data and transient allocations contribute to process memory.
 
 Cancellation before the commit decision preserves the destination. A commit
 already in progress may finish after the future is dropped. Worker cleanup keeps
@@ -244,8 +300,23 @@ leave the owner intact.
 `accept_termination` and `confirm_termination` support recovery after discarded
 output. An admitted slot is released only after proven remote termination and
 response EOF or discard. Early stop evidence retains the slot while unread data
-remains. Dropping an unresolved admitted response permanently quarantines its
-slot in that client; retain the owner for reconciliation. `cancel()` invalidates
+remains. Dropping an unresolved admitted response quarantines its slot. Retain the
+owner when possible. If it has been dropped, recover the original receipt and
+authorize observation separately.
+
+```rust,no_run
+# use antalya_rs::{AntalyaClient, Error, RecoveryReceipt};
+# async fn recover(client: &AntalyaClient, receipt: &RecoveryReceipt) -> Result<bool, Error> {
+let proof = client.observe_terminal(receipt).await?;
+let released = client.release_quarantined(&proof);
+# Ok(released)
+# }
+```
+
+The original shared pool releases the matching slot once. A foreign observation,
+a live owner or a repeated release returns `false`. Mere observation leaves
+capacity unchanged. Without a saved receipt and terminal proof the slot stays
+quarantined. Releasing it cannot recover discarded rows. `cancel()` invalidates
 delivery before requesting remote cancellation; cancelling that future keeps the
 slot quarantined. A new client does not recover an outstanding-work ledger.
 
@@ -262,12 +333,13 @@ For DDL requiring durable intent, use `prepare_authorized_command` with
   chunks, observe the receipt separately, then call `accept_termination`.
 
 A command's effect can be proven after a lost reply using its exact terminal
-receipt. An unresolved dispatched owner retains admission; dropping it
-permanently quarantines that slot. Recover the durable outstanding-work ledger
+receipt. An unresolved dispatched owner holds its slot. After drop, the same
+[`release_quarantined` procedure](#admitted-arrow-decoding) applies to that slot.
+Recover the durable outstanding-work ledger
 before admitting work after a restart. Absence of a log record remains Unknown,
 including for a prepared operation that might never have been sent.
 
-The simpler `execute_command()` returns a report without a durable pre-dispatch
+Neither `execute_command()` nor `execute_command_report()` provides a durable pre-dispatch
 receipt or retained recovery owner. Bound parameter/setting counts and values,
 database names and generic token sizes in the application; request construction
 can copy these inputs.
@@ -298,7 +370,7 @@ masking in responses, SQL-visible metadata and query-log fields.
 family for these helpers: 26.6 from 26.6.8.20004 and 26.8 from 26.8.34.20001.
 Later patches within those families are accepted; other families need crate
 qualification. Ordinary query execution does not use this helper version gate.
-Use `execute_command()` and inspect its report for DDL. Iceberg metadata updates
+Use `execute_command()` and propagate its errors for DDL. Iceberg metadata updates
 and Puffin operations belong to a separate `iceberg-rust` integration.
 
 ## Measured Arrow transport and framed completion
@@ -333,11 +405,11 @@ let client = AntalyaClient::new(config)?;
 # Ok(()) }
 ```
 
-This option applies to high-level Arrow `Execution`, with either query-log or
-`InBand` completion. Raw/admitted transport and export APIs retain their existing
-profiles. It does not enable HTTP content compression. The client owns this
-setting: a per-query `output_format_arrow_compression_method` cannot override it.
-Uncompressed responses are also accepted; LZ4 and unknown codecs are refused.
+This option applies to high-level Arrow `Execution` with either completion mode
+and to [validated exports](#validated-ipc-exports). Raw and admitted transport
+keep their existing profiles. HTTP content compression stays disabled. Per-query
+settings cannot override `output_format_arrow_compression_method`.
+High-level streaming accepts uncompressed responses and refuses LZ4 and unknown codecs.
 
 Before Arrow sees a compressed message, the client buffers at most one IPC
 message, bounds its metadata to 64 KiB and its encoded body to
@@ -361,7 +433,6 @@ your data and concurrency before enabling it. `decode` includes preflight and
 decompression, while `wire_bytes` retains its HTTP-entity meaning. The Arrow
 [compression format](https://arrow.apache.org/docs/format/Columnar.html#compression)
 and Zstd's [single-shot memory model](https://github.com/facebook/zstd/wiki/Using-libzstd-in-a-memory-constrained-environment)
-explain the bounds used here. LZ4 support would require a separately bounded
-decoder path; it is not enabled by relaxing the existing guard.
+explain the bounds used here.
 
 See [testing](testing.md) for fixture versions and reproducible commands.

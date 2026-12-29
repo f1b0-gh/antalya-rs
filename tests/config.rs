@@ -3,7 +3,7 @@ use antalya_rs::{AntalyaClient, Config, Credentials, Endpoint, Format, Parameter
 use antalya_rs::{AuthorizationContext, AuthorizedRequest};
 use std::time::Duration;
 fn endpoint() -> Endpoint {
-    Endpoint::parse("http://127.0.0.1:8123").unwrap()
+    Endpoint::parse_insecure_http("http://127.0.0.1:8123").unwrap()
 }
 #[test]
 fn impossible_deadline_is_a_typed_configuration_error() {
@@ -103,26 +103,11 @@ fn client_rejects_impossible_resource_and_result_limits() {
     use antalya_rs::{ExecutionLimits, PoolOptions, ResourceLimits, TerminalPolicy};
     let config = || Config::new(endpoint(), Credentials::bearer("token").unwrap());
     for limits in [
-        ResourceLimits {
-            max_active_queries: 0,
-            ..ResourceLimits::default()
-        },
-        ResourceLimits {
-            max_control_queries: 0,
-            ..ResourceLimits::default()
-        },
-        ResourceLimits {
-            max_export_tasks: 0,
-            ..ResourceLimits::default()
-        },
-        ResourceLimits {
-            max_retained_bytes: usize::MAX,
-            ..ResourceLimits::default()
-        },
-        ResourceLimits {
-            max_active_queries: usize::MAX,
-            ..ResourceLimits::default()
-        },
+        ResourceLimits::default().max_active_queries(0),
+        ResourceLimits::default().max_control_queries(0),
+        ResourceLimits::default().max_export_tasks(0),
+        ResourceLimits::default().max_retained_bytes(usize::MAX),
+        ResourceLimits::default().max_active_queries(usize::MAX),
     ] {
         assert!(matches!(
             AntalyaClient::new(config().resources(limits)),
@@ -130,22 +115,10 @@ fn client_rejects_impossible_resource_and_result_limits() {
         ));
     }
     for limits in [
-        ExecutionLimits {
-            max_rows: 0,
-            ..ExecutionLimits::default()
-        },
-        ExecutionLimits {
-            max_batches: 0,
-            ..ExecutionLimits::default()
-        },
-        ExecutionLimits {
-            max_batch_bytes: 65 * 1024 * 1024,
-            ..ExecutionLimits::default()
-        },
-        ExecutionLimits {
-            max_total_bytes: 1,
-            ..ExecutionLimits::default()
-        },
+        ExecutionLimits::default().max_rows(0),
+        ExecutionLimits::default().max_batches(0),
+        ExecutionLimits::default().max_batch_bytes(65 * 1024 * 1024),
+        ExecutionLimits::default().max_total_bytes(1),
     ] {
         assert!(matches!(
             AntalyaClient::new(config().execution_limits(limits)),
@@ -153,24 +126,20 @@ fn client_rejects_impossible_resource_and_result_limits() {
         ));
     }
     assert!(
-        AntalyaClient::new(config().pool(PoolOptions {
-            idle_timeout: Duration::MAX,
-            ..PoolOptions::default()
-        }))
+        AntalyaClient::new(config().pool(PoolOptions::default().idle_timeout(Duration::MAX)))
+            .is_err()
+    );
+    assert!(
+        AntalyaClient::new(
+            config().terminal_policy(TerminalPolicy::default().initial_delay(Duration::ZERO))
+        )
         .is_err()
     );
     assert!(
-        AntalyaClient::new(config().terminal_policy(TerminalPolicy {
-            initial_delay: Duration::ZERO,
-            ..TerminalPolicy::default()
-        }))
-        .is_err()
-    );
-    assert!(
-        AntalyaClient::new(config().terminal_policy(TerminalPolicy {
-            initial_delay: Duration::from_secs(1),
-            ..TerminalPolicy::default()
-        }))
+        AntalyaClient::new(
+            config()
+                .terminal_policy(TerminalPolicy::default().initial_delay(Duration::from_secs(1)))
+        )
         .is_err()
     );
 }
@@ -179,14 +148,12 @@ fn client_rejects_impossible_resource_and_result_limits() {
 fn zero_queue_and_disabled_idle_pool_are_valid() {
     use antalya_rs::{PoolOptions, ResourceLimits};
     let config = Config::new(endpoint(), Credentials::bearer("token").unwrap())
-        .resources(ResourceLimits {
-            max_queued_queries: 0,
-            ..ResourceLimits::default()
-        })
-        .pool(PoolOptions {
-            max_idle_per_host: 0,
-            idle_timeout: Duration::ZERO,
-        });
+        .resources(ResourceLimits::default().max_queued_queries(0))
+        .pool(
+            PoolOptions::default()
+                .max_idle_per_host(0)
+                .idle_timeout(Duration::ZERO),
+        );
     assert!(AntalyaClient::new(config).is_ok());
 }
 
@@ -223,4 +190,88 @@ fn bearer_replacement_is_validated_redacted_and_preserves_existing_requests() {
     );
     assert_eq!(original.url(), request.url());
     assert!(!format!("{selected:?}").contains("rotated-secret"));
+}
+
+#[test]
+fn https_only_endpoints_reject_cleartext_before_building_requests() {
+    assert!(Endpoint::parse_https("https://db.example:8443/path").is_ok());
+    for url in [
+        "http://db.example",
+        "http://localhost",
+        "https://user@db.example",
+        "https://db.example?password=secret",
+    ] {
+        assert!(matches!(
+            Endpoint::parse_https(url),
+            Err(antalya_rs::Error::InvalidEndpoint)
+        ));
+    }
+}
+
+#[test]
+fn server_time_limit_uses_elapsed_time_and_refuses_partial_results() {
+    let client = AntalyaClient::new(Config::new(
+        endpoint(),
+        Credentials::bearer("token").unwrap(),
+    ))
+    .unwrap();
+    let query = Query::new("SELECT 1", "deadline").unwrap();
+    assert!(query.clone().max_execution_time(0).is_err());
+    let original = client.build_request(&query, Format::Json).unwrap();
+    assert!(
+        !original
+            .url()
+            .query_pairs()
+            .any(|(key, _)| key == "max_execution_time")
+    );
+    let limited = query
+        .setting("timeout_overflow_mode", "break")
+        .unwrap()
+        .max_execution_time(15)
+        .unwrap();
+    for request in [
+        client.build_request(&limited, Format::Json).unwrap(),
+        client.build_command_request(&limited).unwrap(),
+    ] {
+        let settings: std::collections::BTreeMap<_, _> = request.url().query_pairs().collect();
+        assert_eq!(settings["max_execution_time"], "15");
+        assert_eq!(settings["timeout_before_checking_execution_speed"], "0");
+        assert_eq!(settings["timeout_overflow_mode"], "throw");
+    }
+}
+
+#[test]
+fn configuration_builders_preserve_untouched_defaults() {
+    use antalya_rs::{
+        ExecutionLimits, PoolOptions, ResourceLimits, TerminalPolicy, TerminalStrategy,
+    };
+    let resources = ResourceLimits::default()
+        .max_active_queries(2)
+        .max_queued_queries(0)
+        .max_control_queries(3)
+        .max_export_tasks(1);
+    assert_eq!(
+        resources.max_retained_bytes,
+        ResourceLimits::default().max_retained_bytes
+    );
+    assert_eq!(resources.max_active_queries, 2);
+    assert_eq!(resources.max_queued_queries, 0);
+    assert_eq!(resources.max_control_queries, 3);
+    assert_eq!(resources.max_export_tasks, 1);
+    let limits = ExecutionLimits::default().max_rows(20).max_batches(2);
+    assert_eq!(limits.max_rows, 20);
+    assert_eq!(limits.max_batches, 2);
+    assert_eq!(
+        limits.max_total_bytes,
+        ExecutionLimits::default().max_total_bytes
+    );
+    let policy = TerminalPolicy::default().strategy(TerminalStrategy::ObserveOnly);
+    assert_eq!(
+        policy.initial_delay,
+        TerminalPolicy::default().initial_delay
+    );
+    assert_eq!(policy.strategy, TerminalStrategy::ObserveOnly);
+    let pool = PoolOptions::default().max_idle_per_host(1);
+    assert_eq!(pool.idle_timeout, PoolOptions::default().idle_timeout);
+    assert_eq!(pool.max_idle_per_host, 1);
 }

@@ -32,7 +32,7 @@ fn request(endpoint: antalya_rs::Endpoint) -> Result<AuthorizedRequest> {
 
 #[test]
 fn receiver_profile_binds_exact_credentials_and_conservative_expiry() -> Result {
-    let endpoint = antalya_rs::Endpoint::parse("http://127.0.0.1:1")?;
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http("http://127.0.0.1:1")?;
     let config = Config::jwt_receiver(profile(endpoint.clone())?, VALID)?;
     assert_eq!(config.receiver_refuses_by(), Some(EXPIRY + 3));
     assert!(!format!("{config:?}").contains(VALID));
@@ -45,7 +45,7 @@ fn receiver_profile_binds_exact_credentials_and_conservative_expiry() -> Result 
 
 #[test]
 fn ambiguous_or_unbounded_expiry_metadata_is_refused() -> Result {
-    let endpoint = antalya_rs::Endpoint::parse("http://127.0.0.1:1")?;
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http("http://127.0.0.1:1")?;
     for token in [
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJpc3N1ZXIiLCJhdWQiOiJhdWRpZW5jZSIsInN1YiI6ImZpeHR1cmUiLCJleHAiOjQxMDI0NDQ4MDAsImV4cCI6MX0.c2ln",
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJpc3N1ZXIiLCJhdWQiOiJhdWRpZW5jZSIsInN1YiI6ImZpeHR1cmUiLCJleHAiOjQxMDI0NDQ4MDAuMH0.c2ln",
@@ -65,7 +65,7 @@ fn ambiguous_or_unbounded_expiry_metadata_is_refused() -> Result {
 
 #[test]
 fn numeric_date_stays_in_exact_supported_receiver_range() -> Result {
-    let endpoint = antalya_rs::Endpoint::parse("http://127.0.0.1:1")?;
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http("http://127.0.0.1:1")?;
     for expiry in [u64::from(u32::MAX) + 1, (1_u64 << 53) + 1] {
         let payload =
             format!(r#"{{"iss":"issuer","aud":"audience","sub":"fixture","exp":{expiry}}}"#);
@@ -101,7 +101,7 @@ fn synthetic(header: &str, payload: &str) -> String {
 #[test]
 fn duplicate_extensions_and_oversized_metadata_keep_typed_refusals() -> Result {
     use std::error::Error as _;
-    let endpoint = antalya_rs::Endpoint::parse("http://127.0.0.1:1")?;
+    let endpoint = antalya_rs::Endpoint::parse_insecure_http("http://127.0.0.1:1")?;
     let payload = r#"{"iss":"issuer","aud":"audience","sub":"fixture","exp":4102444800}"#;
     for header in [
         r#"{"alg":"HS256","alg":"HS256"}"#,
@@ -249,11 +249,11 @@ async fn credential_selection_preserves_original_preparation_and_shared_admissio
     use antalya_rs::{Cause, ResourceLimits};
     let server = support::Server::new(support::stream(1), 2, false, 200);
     let original = AntalyaClient::new(
-        Config::jwt_receiver(profile(server.endpoint.clone())?, VALID)?.resources(ResourceLimits {
-            max_active_queries: 1,
-            max_queued_queries: 0,
-            ..ResourceLimits::default()
-        }),
+        Config::jwt_receiver(profile(server.endpoint.clone())?, VALID)?.resources(
+            ResourceLimits::default()
+                .max_active_queries(1)
+                .max_queued_queries(0),
+        ),
     )?;
     let prepared = original
         .prepare_authorized_arrow(request(server.endpoint.clone())?)
@@ -312,16 +312,16 @@ async fn credential_selection_cannot_reset_quarantine_or_retarget_client() -> Re
     let server = support::Server::new(support::stream(1), 2, false, 200);
     let original = AntalyaClient::new(
         Config::new(server.endpoint.clone(), Credentials::bearer("opaque")?).resources(
-            ResourceLimits {
-                max_active_queries: 1,
-                max_queued_queries: 0,
-                ..ResourceLimits::default()
-            },
+            ResourceLimits::default()
+                .max_active_queries(1)
+                .max_queued_queries(0),
         ),
     )?;
     assert!(matches!(
         original.with_jwt_receiver(
-            profile(antalya_rs::Endpoint::parse("http://127.0.0.1:1")?)?,
+            profile(antalya_rs::Endpoint::parse_insecure_http(
+                "http://127.0.0.1:1"
+            )?)?,
             VALID
         ),
         Err(ReceiverError::Scope)

@@ -1,0 +1,22 @@
+name: Track Arrow's chrono dependency
+
+on:
+  schedule:
+    - cron: '27 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for a stable arrow-array release without mandatory chrono
+        run: |
+          curl --fail --silent --show-error --retry 3 https://index.crates.io/ar/ro/arrow-array \
+            | python3 scripts/track_arrow_chrono.py

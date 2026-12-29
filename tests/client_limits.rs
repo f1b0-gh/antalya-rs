@@ -21,7 +21,9 @@ async fn default_execution_rejects_excess_rows_before_delivery() {
     writer.finish().unwrap();
     drop(writer);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let endpoint =
+        Endpoint::parse_insecure_http(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
     let task = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         socket
