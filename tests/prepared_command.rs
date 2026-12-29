@@ -75,6 +75,7 @@ impl std::error::Error for TestError {
 struct State {
     requests: Mutex<Vec<String>>,
     proof: AtomicU8,
+    invalid_identity: AtomicBool,
     block_data: AtomicBool,
     block_proof: AtomicBool,
     stop: AtomicBool,
@@ -194,7 +195,11 @@ fn serve(listener: TcpListener, state: &State) -> io::Result<()> {
         let data = request.contains("CREATE TABLE frozen");
         let proof = request.contains("system.query_log");
         let response = if request.contains("currentUser() AS principal") {
-            r#"{"data":[{"principal":"fixture"}]}"#.to_owned()
+            if state.invalid_identity.load(Ordering::Acquire) {
+                r#"{"data":[]}"#.to_owned()
+            } else {
+                r#"{"data":[{"principal":"fixture"}]}"#.to_owned()
+            }
         } else if request.contains("system.query_log") {
             let (starts, finishes, errors, cancelled) = match state.proof.load(Ordering::Acquire) {
                 1 => (1, 1, 0, 0),
@@ -871,5 +876,143 @@ async fn real_command_receipt_confirms_a_hot_copy_after_client_restart() -> Resu
         .await;
     result?;
     assert_eq!(cleanup?.outcome, Outcome::Succeeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_can_recover_one_dropped_slot_after_excluding_delayed_execution()
+-> Result<(), TestError> {
+    let server = Server::new()?;
+    let client = server.client()?;
+    let prepared = client
+        .prepare_authorized_command(server.request("fenced")?)
+        .await?;
+    let receipt = prepared.recovery_receipt()?;
+    let mut command = prepared.start()?;
+    let report = command.run().await?;
+    assert_eq!(report.outcome, Outcome::Unknown);
+    assert_eq!(report.receipt.marker(), receipt.marker());
+    assert_eq!(report.receipt.principal(), receipt.principal());
+    assert!(!client.release_quarantined_after_fence(&receipt));
+    drop(command);
+
+    let foreign = RecoveryReceipt::restore(
+        server.endpoint.clone(),
+        receipt.query_id().to_owned(),
+        receipt.marker().to_owned(),
+        "other".into(),
+    )?;
+    assert!(!client.release_quarantined_after_fence(&foreign));
+    assert!(!server.client()?.release_quarantined_after_fence(&receipt));
+    assert!(matches!(
+        client
+            .prepare_authorized_command(server.request("held")?)
+            .await,
+        Err(Error::Context {
+            phase: Phase::Queue,
+            cause: Cause::Capacity
+        })
+    ));
+    let before = server.requests()?.len();
+    // The local fixture has completed the request without forwarding it to a database.
+    assert!(
+        client
+            .clone()
+            .release_quarantined_after_fence(&report.receipt)
+    );
+    assert!(!client.release_quarantined_after_fence(&receipt));
+    assert_eq!(server.requests()?.len(), before);
+    assert_eq!(report.outcome, Outcome::Unknown);
+    drop(
+        client
+            .prepare_authorized_command(server.request("available")?)
+            .await?,
+    );
+    server.finish()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_direct_command_can_be_observed_without_replay() -> Result<(), TestError> {
+    let server = Server::new()?;
+    let client = server.client()?;
+    let result = client
+        .execute_command(Query::new("CREATE TABLE frozen", "direct-unknown")?)
+        .await;
+    let Err(antalya_rs::CommandError::Unknown(report)) = result else {
+        return Err(io::Error::other("expected missing proof").into());
+    };
+    let receipt = &report.receipt;
+    assert_eq!(receipt.query_id(), "direct-unknown");
+    assert_eq!(receipt.principal(), "fixture");
+    assert!(receipt.log_since().is_some());
+    let debug = format!("{report:?}");
+    for private in [
+        receipt.query_id(),
+        receipt.marker(),
+        receipt.endpoint(),
+        receipt.principal(),
+    ] {
+        assert!(!debug.contains(private));
+    }
+    server.state.proof.store(1, Ordering::Release);
+    let observer = server.client()?;
+    assert_eq!(
+        observer.confirm_termination(receipt).await?,
+        antalya_rs::RemoteTermination::Succeeded
+    );
+    let requests = server.requests()?;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.contains("CREATE TABLE frozen"))
+            .count(),
+        1
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.contains(&format!("log_comment={}", receipt.marker())))
+    );
+    let lookup = requests
+        .last()
+        .ok_or_else(|| io::Error::other("missing lookup"))?;
+    assert!(lookup.contains("param_id=direct-unknown"));
+    assert!(lookup.contains(&format!("param_nonce={}", receipt.marker())));
+    assert!(lookup.contains("param_principal=fixture"));
+    assert!(lookup.contains("param_log_since="));
+    server.finish()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_command_identity_prevents_dispatch() -> Result<(), TestError> {
+    let server = Server::new()?;
+    server.state.invalid_identity.store(true, Ordering::Release);
+    let client = server.client()?;
+    let result = client
+        .execute_command(Query::new("CREATE TABLE frozen", "invalid-identity")?)
+        .await;
+    assert!(matches!(
+        result,
+        Err(antalya_rs::CommandError::BeforeDispatch(Error::Context {
+            phase: Phase::Identity,
+            cause: Cause::IdentityMismatch
+        }))
+    ));
+    let requests = server.requests()?;
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("currentUser() AS principal"));
+    assert!(!requests[0].contains("CREATE TABLE frozen"));
+    server
+        .state
+        .invalid_identity
+        .store(false, Ordering::Release);
+    drop(
+        client
+            .prepare_authorized_command(server.request("next")?)
+            .await?,
+    );
+    server.finish()?;
     Ok(())
 }

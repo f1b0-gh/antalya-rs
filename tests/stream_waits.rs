@@ -667,7 +667,7 @@ async fn cancelled_raw_reads_release_reservations_before_switching_to_ipc() {
 #[tokio::test]
 async fn command_dispatch_timeout_keeps_diagnostics_for_both_apis() {
     for retain_report in [false, true] {
-        let server = StalledServer::new();
+        let server = StalledServer::profile(true, 200);
         let client = AntalyaClient::new(
             Config::new(
                 server.endpoint.clone(),
@@ -693,7 +693,9 @@ async fn command_dispatch_timeout_keeps_diagnostics_for_both_apis() {
         };
         assert_eq!(report.outcome, Outcome::Unknown);
         assert_eq!(report.metrics.last_error, Some(timeout));
-        assert_eq!(report.metrics.control_requests, 0);
+        assert_eq!(report.receipt.query_id(), "wait-stall");
+        assert_eq!(report.receipt.principal(), "fixture");
+        assert_eq!(report.metrics.control_requests, 1);
         assert!(report.metrics.data_poll > Duration::ZERO);
         assert!(report.metrics.total >= report.metrics.data_poll);
         assert_eq!(report.ensure_success(), Err(timeout));

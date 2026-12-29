@@ -71,7 +71,7 @@ fn validate_types<'a>(
     Ok(())
 }
 impl Layout<'_> {
-    fn buffer(&mut self, minimum: usize) -> Result<(), DecodeError> {
+    fn buffer(&mut self, minimum: usize) -> Result<usize, DecodeError> {
         let buffers = self.batch.buffers().ok_or(DecodeError::Layout)?;
         if self.buffer >= buffers.len() {
             return Err(DecodeError::Layout);
@@ -86,7 +86,26 @@ impl Layout<'_> {
         if self.bytes > self.limit {
             return Err(DecodeError::Limit);
         }
+        Ok(size)
+    }
+    // Arrow can reinterpret the entire buffer as a typed slice, even when
+    // fewer elements are used. A partial trailing element panics in typed_data.
+    // Compressed IPC reaches this point with expanded buffer lengths.
+    fn typed_buffer(&mut self, elements: usize, width: usize) -> Result<(), DecodeError> {
+        let minimum = elements.checked_mul(width).ok_or(DecodeError::Limit)?;
+        if !self.buffer(minimum)?.is_multiple_of(width) {
+            return Err(DecodeError::Layout);
+        }
         Ok(())
+    }
+    fn offsets(&mut self, rows: usize, large: bool) -> Result<(), DecodeError> {
+        // Arrow permits a zero-length offsets buffer for an empty array.
+        let elements = if rows == 0 {
+            0
+        } else {
+            rows.checked_add(1).ok_or(DecodeError::Limit)?
+        };
+        self.typed_buffer(elements, if large { 8 } else { 4 })
     }
     fn buffers(&mut self, count: usize) -> Result<(), DecodeError> {
         let available = self.batch.buffers().ok_or(DecodeError::Layout)?.len();
@@ -110,7 +129,11 @@ impl Layout<'_> {
         use DataType::*;
         match data_type {
             Null => {}
-            Utf8 | Binary | LargeUtf8 | LargeBinary => self.buffers(3)?,
+            Utf8 | Binary | LargeUtf8 | LargeBinary => {
+                self.buffer(0)?;
+                self.offsets(rows, matches!(data_type, LargeUtf8 | LargeBinary))?;
+                self.buffer(0)?;
+            }
             Utf8View | BinaryView => {
                 let counts = self
                     .batch
@@ -122,14 +145,24 @@ impl Layout<'_> {
                 let count =
                     usize::try_from(counts.get(self.variadic)).map_err(|_| DecodeError::Layout)?;
                 self.variadic += 1;
-                self.buffers(count.checked_add(2).ok_or(DecodeError::Limit)?)?;
+                self.buffer(0)?;
+                self.typed_buffer(rows, 16)?;
+                self.buffers(count)?;
             }
             List(child) | LargeList(child) | Map(child, _) => {
-                self.buffers(2)?;
+                self.buffer(0)?;
+                self.offsets(rows, matches!(data_type, LargeList(_)))?;
                 self.field(child.data_type())?;
             }
             ListView(child) | LargeListView(child) => {
-                self.buffers(3)?;
+                self.buffer(0)?;
+                let width = if matches!(data_type, LargeListView(_)) {
+                    8
+                } else {
+                    4
+                };
+                self.typed_buffer(rows, width)?;
+                self.typed_buffer(rows, width)?;
                 self.field(child.data_type())?;
             }
             FixedSizeList(child, size) => {
@@ -161,13 +194,24 @@ impl Layout<'_> {
                 }
                 self.buffer(rows)?;
                 if *mode == UnionMode::Dense {
-                    self.buffer(rows.checked_mul(4).ok_or(DecodeError::Limit)?)?;
+                    self.typed_buffer(rows, 4)?;
                 }
                 for (_, child) in fields.iter() {
                     self.field(child.data_type())?;
                 }
             }
-            _ => self.buffers(2)?,
+            Boolean => {
+                self.buffer(0)?;
+                self.buffer(rows.div_ceil(8))?;
+            }
+            _ => {
+                let physical = match data_type {
+                    Dictionary(key, _) => key.as_ref(),
+                    other => other,
+                };
+                self.buffer(0)?;
+                self.typed_buffer(rows, physical.primitive_width().ok_or(DecodeError::Layout)?)?;
+            }
         }
         Ok(())
     }

@@ -282,6 +282,14 @@ impl AntalyaClient {
         if format == Format::Json || options.max_bytes == 0 {
             return Err(Error::InvalidRequest);
         }
+        // Reject impossible reservations before creating a file or dispatching.
+        // Acquire only after spooling so queued writes can use the same pool.
+        let validation_bytes = self
+            .config
+            .execution_limits
+            .export_reservation(format)
+            .filter(|&bytes| bytes <= self.resources.retained_capacity())
+            .ok_or(Error::at(Phase::Validation, Cause::Capacity))?;
         let started = Instant::now();
         let deadline = started
             .checked_add(self.config.timeout)
@@ -368,12 +376,7 @@ impl AntalyaClient {
             let queued = Instant::now();
             let lease = self
                 .resources
-                .reserve_active(
-                    self.config
-                        .read_reservation()
-                        .ok_or(Error::InvalidSetting)?,
-                    deadline,
-                )
+                .reserve_active(validation_bytes, deadline)
                 .await?;
             let (reply, response) = oneshot::channel();
             send(&sender, Work::Validate { lease, reply }, deadline).await?;
@@ -768,4 +771,19 @@ mod tests {
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         }
     }
+}
+
+#[cfg(test)]
+mod mutation_tests;
+
+/// Exercise the same spool validator and cumulative limits as the export worker.
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub fn fuzz_decode_export(file: &mut std::fs::File, format: Format) -> Result<(u64, u64), Error> {
+    let limits = ExecutionLimits::default()
+        .max_batch_bytes(64 * 1024)
+        .max_total_bytes(256 * 1024)
+        .max_rows(1024)
+        .max_batches(8);
+    validate_ipc(file, format, limits, || Ok(())).map(|v| (v.rows, v.batches))
 }

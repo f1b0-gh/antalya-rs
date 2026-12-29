@@ -70,14 +70,12 @@ mod tests {
     #[tokio::test]
     async fn cancelled_pending_read_does_not_restart_its_inactivity_deadline() {
         let mut timer = ReadTimer::new(Some(Duration::from_millis(50)));
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(10),
-                timer.wait(Phase::Data, pending::<()>()),
-            )
-            .await
-            .is_err()
-        );
+        {
+            use std::task::{Context, Waker};
+            let mut read = std::pin::pin!(timer.wait(Phase::Data, pending::<()>()));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+        } // Cancel after the first poll without racing another timer.
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
             timer.wait(Phase::Data, ready(7)).await.unwrap_err().cause(),

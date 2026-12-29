@@ -102,7 +102,7 @@ fn decode_file(
     let end = file.seek(SeekFrom::End(-10)).map_err(|_| invalid())?;
     file.read_exact(&mut trailer).map_err(io)?;
     let len = read_footer_length(trailer).map_err(|_| invalid())?;
-    if len > cap.max(METADATA_CAP) {
+    if len > limits.export_footer_cap() {
         return Err(limit());
     }
     let start = end

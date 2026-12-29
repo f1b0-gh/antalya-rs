@@ -128,10 +128,32 @@ pub struct ExecutionLimits {
     /// Allocation capacities deduplicated within a batch, plus conservative
     /// array metadata. Independently retained batches are charged separately.
     /// High-level reads reserve this amount before polling the network; Zstd
-    /// reads reserve twice this amount plus 512 KiB for bounded staging.
+    /// reads and all exports reserve twice this amount plus 512 KiB for staging.
+    /// File exports also reserve the footer bound (at least 64 KiB).
     pub max_batch_bytes: usize,
 }
 impl ExecutionLimits {
+    fn compressed_reservation(&self) -> Option<usize> {
+        self.max_batch_bytes.checked_mul(2)?.checked_add(512 * 1024)
+    }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn export_footer_cap(&self) -> usize {
+        self.max_batch_bytes.max(64 * 1024)
+    }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn export_reservation(&self, format: Format) -> Option<usize> {
+        // Both validators accept compressed IPC even if the server ignored
+        // a request for plain IPC. FileDecoder also borrows the live footer.
+        let bytes = self.compressed_reservation()?;
+        match format {
+            Format::ArrowStream => Some(bytes),
+            Format::Arrow => bytes.checked_add(self.export_footer_cap()),
+            Format::Json => None,
+        }
+    }
+
     /// Set the maximum number of rows for one execution.
     #[must_use]
     pub fn max_rows(mut self, value: u64) -> Self {
@@ -303,10 +325,9 @@ impl Config {
         self
     }
     pub(crate) fn read_reservation(&self) -> Option<usize> {
-        let bytes = self.execution_limits.max_batch_bytes;
         match self.arrow_compression {
-            ArrowCompression::None => Some(bytes),
-            ArrowCompression::Zstd => bytes.checked_mul(2)?.checked_add(512 * 1024),
+            ArrowCompression::None => Some(self.execution_limits.max_batch_bytes),
+            ArrowCompression::Zstd => self.execution_limits.compressed_reservation(),
         }
     }
     pub fn database(mut self, database: &str) -> Result<Self, Error> {

@@ -25,10 +25,13 @@ atomic exports, and prepared/admitted transports. Loopback HTTP fault tests
 need permission to bind local sockets. Live server tests are marked `ignored`
 and run separately; a successful default test run does not execute them.
 
-The Arrow suite mutates each byte of small Zstd and LZ4 streams in turn and
-checks the export validator's size bounds and behavior after a rejection.
-Separate cases cover falsified expansion lengths and oversized file footers.
-These cases are deterministic. They do not measure fuzzing coverage.
+The stream guard test flips one bit in each byte of small Zstd and LZ4
+streams and checks frame bounds and rejection behavior. A separate deterministic
+test passes mutated Arrow files and streams through the export worker's full
+IPC validator, including footer parsing, dictionaries, decompression, Arrow
+decoding and cumulative limits. It covers plain, LZ4 and Zstd inputs. Some
+mutations are valid. Separate cases check forged expansion lengths and oversized
+footers. See [Fuzzing IPC exports](#fuzzing-ipc-exports) for coverage-guided runs.
 
 The default configuration enables both `arrow` and `tls`. The
 [GitHub Actions workflow](../.github/workflows/ci.yml) covers all four feature
@@ -37,7 +40,8 @@ and a package build that compiles the archived source,
 and separate query-log and framed server jobs. The query-log job also runs the
 admitted transport, IPC, Arrow decoder and prepared-command live tests. Both
 server jobs run the restrictive-user and Catalog deployment qualification.
-CI runs on pushes to `main`, pull requests, and manual dispatch.
+CI runs on pushes to `main`, pull requests, and manual dispatch. The dependency
+audit also runs every Monday at 07:17 UTC, including weeks without commits.
 See the [Actions runs](https://github.com/f1b0-gh/antalya-rs/actions/workflows/ci.yml)
 for executed results.
 
@@ -65,18 +69,43 @@ Retire the check once the resolved graph no longer contains `chrono`.
 
 Package verification requires a clean working tree and registry access. It verifies
 the archive's build, while the feature matrix and server jobs exercise behavior.
-Version 0.2.0 is distributed through its GitHub tag. The package check
+Version 0.3.0 is distributed through its GitHub tag. The package check
 builds the archive locally without uploading it. For a future crates.io release, also run
 `cargo publish --registry crates-io --dry-run --locked --all-features`. CI uses `cargo package` so it
 can verify an already-published version without registry duplicate-version warnings.
 The docs.rs build enables all features, including TLS.
+
+## Fuzzing IPC exports
+
+With nightly Rust and `cargo-fuzz` installed, run these commands from the
+repository root. The first command generates six small validated inputs.
+The second mutates those inputs with libFuzzer. Set a time limit appropriate
+for the machine.
+
+```sh
+ANTALYA_FUZZ_CORPUS="$PWD/fuzz/corpus/decode_export" \
+  cargo test --locked --lib write_export_fuzz_corpus -- --ignored
+cargo +nightly fuzz run decode_export -- -max_len=262144 -max_total_time=60
+```
+
+The [target](../fuzz/fuzz_targets/decode_export.rs) uses a temporary file and
+tries both formats. It exercises `validate_ipc` and `decode_export` with
+64 KiB per batch, 256 KiB cumulative storage, 1,024 rows and eight batches.
+It skips HTTP, terminal proof and publication. Ordinary decoder rejections
+are expected. Preserve any crash input from `fuzz/artifacts/decode_export`
+and turn it into a regression test. The standalone fuzz workspace keeps
+libFuzzer out of the client dependency graph.
 
 ## Arrow compatibility
 
 The qualified Rust dependency set is `clickhouse =0.15.3` and Arrow `=59.3.3`.
 All Arrow crates in the resolved graph must use the same release because the
 client exchanges Rust Arrow types with consumers. CI checks manifest pins and
-lockfile alignment, including transitive Arrow crates.
+lockfile alignment, including transitive Arrow crates. It also checks that
+the client and `arrow-ipc` both depend directly on one resolved `lz4_flex`
+package. Preflight counts expanded bytes using the same decoder as Arrow.
+For applications with their own lockfile, inspect `cargo tree -i lz4_flex`
+in the application workspace after dependency upgrades.
 
 Dependabot groups ClickHouse and Arrow updates for joint qualification. Arrow
 major updates are excluded from automatic proposals; moving beyond 59 requires

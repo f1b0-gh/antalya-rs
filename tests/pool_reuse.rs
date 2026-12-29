@@ -15,6 +15,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestKind {
+    Identity,
     Command,
     Flush,
     Observe,
@@ -164,6 +165,11 @@ fn serve(
         let sql = String::from_utf8(body).map_err(io::Error::other)?;
         let (kind, reply): (_, &[u8]) = if sql.contains("FROM system.query_log") {
             (RequestKind::Observe, br#"{"data":[{"starts":1,"finishes":1,"errors":0,"cancelled":0,"result_rows":0,"read_rows":0,"read_bytes":0}]}"#)
+        } else if sql.contains("currentUser() AS principal") {
+            (
+                RequestKind::Identity,
+                br#"{"data":[{"principal":"fixture"}]}"#,
+            )
         } else if sql.trim() == "SYSTEM FLUSH LOGS query_log" {
             (RequestKind::Flush, b"")
         } else if sql.trim() == "CREATE DATABASE pool_fixture" {
@@ -217,7 +223,7 @@ async fn check_pool(
     };
     let rounds = clients.len();
     for (index, client) in clients.into_iter().enumerate() {
-        // Each completed command includes two network round trips on the control
+        // Each command includes identity, flush and observation on the control
         // client, allowing the separate upstream connection to return to its pool.
         let report = client
             .execute_command(
@@ -230,9 +236,9 @@ async fn check_pool(
         assert_eq!(report.metrics.polls, 1);
     }
     let requests = server.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), rounds * 3);
+    assert_eq!(requests.len(), rounds * 4);
     for (index, (_, _, authorization)) in requests.iter().enumerate() {
-        let expected = if rotate && index / 3 == 1 {
+        let expected = if rotate && index / 4 == 1 {
             "Bearer rotated"
         } else {
             "Bearer token"
@@ -240,6 +246,7 @@ async fn check_pool(
         assert_eq!(authorization, expected);
     }
     for kind in [
+        RequestKind::Identity,
         RequestKind::Command,
         RequestKind::Flush,
         RequestKind::Observe,
@@ -265,15 +272,15 @@ async fn check_pool(
 
 #[tokio::test]
 async fn configured_pool_reuses_upstream_and_control_connections_across_clones() {
-    check_pool(2, &[2, 4], false).await;
+    check_pool(2, &[2, 6], false).await;
 }
 
 #[tokio::test]
 async fn disabling_idle_pool_disables_upstream_and_control_reuse() {
-    check_pool(0, &[1, 1, 1, 1, 1, 1], false).await;
+    check_pool(0, &[1; 8], false).await;
 }
 
 #[tokio::test]
 async fn bearer_replacement_reuses_both_pools_and_keeps_original_view_usable() {
-    check_pool(2, &[3, 6], true).await;
+    check_pool(2, &[3, 9], true).await;
 }
