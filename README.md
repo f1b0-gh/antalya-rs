@@ -109,7 +109,7 @@ needed.
 
 | Component | Version | Why we keep it fixed |
 |---|---|---|
-| Rust | **1.99.1** | Our tested compiler and declared minimum; one baseline for builds, tests, Clippy, and documentation. |
+| Rust | **1.99.1** | Minimum supported compiler for 0.3. Development and CI use Rust 1.101.0. |
 | Arrow / ClickHouse crates | **59.3.3 / 0.15.3** | Qualified together for HTTP transport and Arrow IPC decoding. Exact pins preserve the tested combination and keep Rust Arrow types aligned. |
 
 Version **0.3** is qualified only for this setup, including
