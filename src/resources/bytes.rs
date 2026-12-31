@@ -489,7 +489,7 @@ mod tests {
         assert!(fourth.as_mut().poll(&mut cx).is_pending());
         drop(wires);
         for _ in 0..3 {
-            let mut wire = Box::pin(pool.reserve(2, Ownership::Internal, true, deadline()));
+            let mut wire = std::pin::pin!(pool.reserve(2, Ownership::Internal, true, deadline()));
             let Poll::Ready(Ok(lease)) = wire.as_mut().poll(&mut cx) else {
                 panic!("partial frame reader must continue despite a large waiter");
             };

@@ -172,7 +172,7 @@ mod tests {
         let mut large = Box::pin(resources.reserve_bytes(4, deadline()));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(large.as_mut().poll(&mut cx).is_pending());
-        let mut small = Box::pin(resources.reserve_bytes(2, deadline()));
+        let mut small = std::pin::pin!(resources.reserve_bytes(2, deadline()));
         let Poll::Ready(Ok(progress)) = small.as_mut().poll(&mut cx) else {
             panic!("a queued large claim must not capture bytes needed for progress");
         };
