@@ -295,7 +295,7 @@ async fn dropped_data_poll_keeps_byte_reservation_until_execution_drop() {
     let mut second = client.fetch_arrow(query("retained-second")).await.unwrap();
     let queued_before = second.metrics().queued;
     {
-        let mut waiting = Box::pin(second.next_batch());
+        let mut waiting = std::pin::pin!(second.next_batch());
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
     }
