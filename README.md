@@ -174,3 +174,5 @@ profiling commands. Generate the local API reference with
 Licensed under [Apache-2.0](https://github.com/f1b0-gh/antalya-rs/blob/v0.3.0/LICENSE).
 
 [Rust crate reference](https://github.com/f1b0-gh/antalya-rs/blob/v0.3.0/docs/rust-crates.md)
+
+See [query completion and failure handling](ARCHITECTURE.md).

@@ -1,5 +1,5 @@
 [package]
-publish = ["kellnr", "crates-io"]
+publish = ["gitea", "crates-io"]
 name = "antalya-rs"
 version = "0.3.0"
 edition = "2024"
